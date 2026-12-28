@@ -6,15 +6,19 @@ Use `hco` for HCOM Conductor. The existing `hcom-project` command still works. [
 
 ## One-line install
 
-**TL;DR** On Linux, paste this line once to install `hco` for your user. It needs Git and uses the public repository without a GitHub login.
+**TL;DR** On Linux with curl and Bash, run this once to check prerequisites and install `hco` for your user.
 
 ```bash
-git clone https://github.com/CansWang/hcom-conductor ~/.hco && mkdir -p ~/.local/bin && ln -s ~/.hco/hcom-project ~/.local/bin/hco
+curl -fsSL https://raw.githubusercontent.com/CansWang/hcom-conductor/main/install.sh | bash
 ```
 
-Check with `hco --help`. If your shell cannot find it, add `export PATH="$HOME/.local/bin:$PATH"` to your shell profile and reopen the terminal. To update this installation, run `git -C ~/.hco pull --ff-only`.
+This executes the [installer](install.sh) from the main branch. To check without installing, replace `| bash` with `| bash -s -- --check`. To review the script locally first, download it, inspect it and run `bash install.sh --check`.
 
-Already using `hcom-project`? Keep your existing checkout and add the short name with `ln -s "$(command -v hcom-project)" ~/.local/bin/hco` instead.
+The installer checks Python 3.9+, Git, tmux, HCOM, Claude Code and Codex. It reports missing or broken commands together and stops before installing Conductor. It prints suggested fixes without running them. After fixing the prerequisites, rerun the same command. Version checks do not verify account access.
+
+On a fresh install, the script clones into `~/.hco` and links `~/.local/bin/hco`. If the directory is missing it creates it. If the shell's command search path (`PATH`) lacks that directory, the script adds a guarded entry to Bash's `.bashrc`, Zsh's `.zshrc`, Fish's `config.fish` or the `.profile` used by sh and Dash. It respects exported `ZDOTDIR` and `XDG_CONFIG_HOME`. Unknown shells and linked profile files get a warning and no profile edit.
+
+Use `| bash -s -- --shell zsh` to override detection, or `| bash -s -- --no-modify-path` to leave profiles alone. Reopen the terminal or run the printed activation command, then try `hco --help`. A repeat install preserves an existing Conductor link. Update a default checkout with `git -C ~/.hco pull --ff-only`.
 
 ## Start a feature
 
