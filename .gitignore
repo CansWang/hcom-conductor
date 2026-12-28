@@ -1,3 +1,23 @@
 /.hcom-local/
 __pycache__/
 *.py[cod]
+
+# Keep experiment outputs private, including generated code and nested run directories.
+# List only the benchmark sources and Markdown reports intended for publication.
+/benchmarks/*
+!/benchmarks/continuity/
+/benchmarks/continuity/*
+!/benchmarks/continuity/README.md
+!/benchmarks/continuity/inbox-first.md
+!/benchmarks/continuity/results.md
+!/benchmarks/continuity/targeted.md
+!/benchmarks/continuity/adapter.py
+!/benchmarks/continuity/inbox-first.sh
+!/benchmarks/continuity/isolate.py
+!/benchmarks/continuity/lookup.py
+!/benchmarks/continuity/replay.py
+!/benchmarks/continuity/report.py
+!/benchmarks/continuity/run.py
+!/benchmarks/continuity/scenarios.py
+!/benchmarks/continuity/suite.sh
+!/benchmarks/continuity/test_recovery.py

@@ -146,6 +146,8 @@ Check for interrupted actions ──> read report ──> integrate and record o
 
 **What still needs judgment** Direct HCOM messages bypass the hold. HCO imports available addressed events on polls and agent commands, including already-read messages. Messages lost from HCOM before import cannot be reconstructed. Older events, changed identities, ambiguous sends, stale revisions and interrupted effects need evidence before replay. Agent-reported jobs and client compaction markers can be incomplete. Never use a live project for a recovery experiment.
 
+**Benchmarks** See the [six original runs](benchmarks/continuity/results.md), [eight inbox-first trials](benchmarks/continuity/inbox-first.md) and [six targeted retrieval trials](benchmarks/continuity/targeted.md). [Run the checks or reproduce the comparisons in scratch](benchmarks/continuity/README.md). The tables and diagrams are in Markdown. Raw measurements stay local.
+
 **Operator recovery** Inspect `--inbox list` and `--inbox show ID` outside an agent. Compare commits, reports, the review archive and the current assignment. Run the following only for a verified outcome on a running managed team. Replace the sample recipient, ID and evidence.
 
 ```bash
