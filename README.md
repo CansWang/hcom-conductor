@@ -76,7 +76,29 @@ hco demo --check-reviews final    # includes the plan check
 
 The lead runs the checks before and after each review. A check prints the current revision and exits with a nonzero status while blocked. The planning revision identifies PLAN.md. The final revision also covers the Git index, tracked changes and non-ignored untracked files. Ignored artifacts and changes inside submodules need separate evidence. A new planning round resets final progress.
 
-The lead appends one JSON object per exchange to `reviews/rounds.jsonl` in the feature folder. Each record contains `stage` (`plan` or `final`), `revision`, integer HCOM event IDs `request` and `reply` in increasing order, and verdicts `lead` and `codex` (each `APPROVED` or `CHANGES`). The launcher checks the records and blocks premature worker launches. It trusts the recorded messages. The lead is instructed to wait for the final check before declaring completion. Features without saved review settings use agent instructions for both stages.
+The launcher checks saved verdicts before starting a worker when you set either review count or when a record exists. The lead must check the final result before reporting completion.
+
+## Read the review history
+
+**TL;DR** Open `.hcom-local/demo/reviews/README.md` for links to every round and both verdicts. The lead records reviews even when you use the default counts.
+
+```text
+reviews/
+  README.md                 generated index
+  planning/
+    round-01.md
+    round-02.md
+  final/
+    round-01.md
+  rounds.jsonl              saved exchanges used to rebuild the pages
+  required.json             present when you set review counts
+```
+
+Run `hco demo --reviews` to refresh the index, restore missing round pages and print the index path without starting agents. HCO preserves existing round pages. A revised plan marks earlier final rounds as superseded and keeps their original numbers. Older records without full text label the missing sections explicitly.
+
+Each page shows the original request, Codex comments, the Claude lead's independent assessment, its response to each finding, resolutions and open issues, both verdicts, the reviewed revision and the two HCOM message numbers. Later rounds document follow-up fixes. The records stay in this checkout's Git-ignored feature directory.
+
+The lead runs `hco demo --record-review` after each exchange. It accepts one JSON object on standard input with `stage` (`plan` or `final`), `revision`, integer HCOM message event IDs `request` and `reply`, verdicts `lead` and `codex` (each `APPROVED` or `CHANGES`), and nonempty text fields `assessment`, `response` and `resolution`. HCO copies both messages from this feature's HCOM database and refuses missing messages. It trusts the lead to cite the correct exchange and report accurate verdicts. Recording depends on the lead running the command.
 
 ## Limit parallel workers
 

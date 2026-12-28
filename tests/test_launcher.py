@@ -7,6 +7,7 @@ import pty
 import runpy
 import shlex
 import shutil
+import sqlite3
 import subprocess as sp
 import tempfile
 import time
@@ -30,9 +31,9 @@ class Launcher(unittest.TestCase):
                         XDG_CONFIG_HOME=str(self.base), TERM="xterm-256color")
         self.cmd("git", "init", "-q", self.repo, cwd=self.base)
 
-    def cmd(self, *argv, cwd=None, fail=False):
+    def cmd(self, *argv, cwd=None, fail=False, stdin=None):
         result = sp.run(argv, env=self.env, cwd=cwd or self.repo,
-                        capture_output=True, text=True, timeout=10)
+                        input=stdin, capture_output=True, text=True, timeout=10)
         self.assertEqual(result.returncode == 0, not fail, (argv, result.stdout, result.stderr))
         return result.stdout
 
@@ -179,6 +180,7 @@ time.sleep(45)
         review = next(a for a in calls if "review" in a)
         self.assertIn("--append-system-prompt", lead)
         self.assertIn("Wait for an explicit user task", lead[-1])
+        self.assertIn("--record-review", lead[-1])
         self.assertIn("Stop work and wait for the user", lead[-1])
         self.assertIn("--hcom-system-prompt", review)
         self.assertIn("Stay idle", review[-1])
@@ -308,6 +310,94 @@ time.sleep(45)
         with (self.local / "demo/reviews/rounds.jsonl").open("a") as log:
             print(json.dumps(dict(stage=stage, revision=revision, request=event,
                                   reply=event+1, lead=lead, codex=codex)), file=log)
+
+    def review_fixture(self):
+        self.cmd(APP, "demo", "--init")
+        folder = self.local / "demo"
+        db = sqlite3.connect(folder / "bus/hcom.db")
+        try:
+            db.execute("CREATE TABLE events(id INTEGER PRIMARY KEY, type TEXT, data TEXT)")
+            for event in range(1, 13):
+                text = f"Review request {event}" if event % 2 else f"Comment {event}\n- edge case ✓"
+                db.execute("INSERT INTO events VALUES (?, 'message', ?)", (event, json.dumps({"text": text})))
+            db.commit()
+        finally:
+            db.close()
+        return folder / "reviews"
+
+    def archive_round(self, stage, revision, event, fail=False, **extra):
+        row = dict(stage=stage, revision=revision, request=event, reply=event+1,
+                   lead="APPROVED", codex="APPROVED", assessment="Independent analysis",
+                   response="Accepted the comment", resolution="Added regression coverage")
+        row.update(extra)
+        return self.cmd(APP, "demo", "--record-review", stdin=json.dumps(row), fail=fail)
+
+    def test_markdown_history(self):
+        reviews = self.review_fixture()
+        plan = self.check_stage("plan")
+        self.archive_round("plan", plan, 1, codex="CHANGES", resolution="Still open")
+        self.check_stage("plan")
+        self.archive_round("plan", plan, 3)
+        final = self.check_stage("final")
+        self.archive_round("final", final, 5)
+        self.check_stage("final", passed=True)
+        first = (reviews / "planning/round-01.md").read_text()
+        for text in ("Comment 2\n> - edge case ✓", "Review request 1", "Independent analysis",
+                     "Accepted the comment", "Still open", "APPROVED", "CHANGES", plan, "../README.md"):
+            self.assertIn(text, first)
+        self.assertNotIn("Comment 4", first)
+        self.assertIn("Added regression coverage", (reviews / "planning/round-02.md").read_text())
+        page = reviews / "final/round-01.md"
+        before = page.read_bytes()
+        self.assertIn(b"Comment 6", before)
+        self.archive_round("plan", plan, 7)
+        self.check_stage("final")
+        self.archive_round("final", final, 9)
+        self.check_stage("final", passed=True)
+        self.assertEqual(page.read_bytes(), before)
+        self.assertIn("Comment 10", (reviews / "final/round-02.md").read_text())
+        index = reviews / "README.md"
+        contents = index.read_text()
+        for link in ("planning/round-01.md", "planning/round-02.md", "final/round-01.md",
+                     "final/round-02.md", "superseded"):
+            self.assertIn(link, contents)
+        self.cmd("git", "check-ignore", "-q", page)
+        page.unlink()
+        index.unlink()
+        (reviews.parent / "bus/hcom.db").unlink()
+        self.assertEqual(self.cmd(APP, "demo", "--reviews").strip(), str(index))
+        self.assertEqual(page.read_bytes(), before)
+        self.assertEqual(index.read_text(), contents)
+
+    def test_markdown_safeguards(self):
+        reviews = self.review_fixture()
+        rev = self.check_stage("plan")
+        self.archive_round("plan", rev, 1, response=" ", fail=True)
+        self.archive_round("plan", rev, 15, fail=True)
+        self.assertFalse((reviews / "rounds.jsonl").exists())
+        target = reviews / "planning/round-01.md"
+        target.symlink_to(self.ignore)
+        self.archive_round("plan", rev, 1, fail=True)
+        self.assertEqual(self.ignore.read_text(), "/.hcom-local/\n")
+        target.unlink()
+        self.archive_round("plan", rev, 1)
+        self.archive_round("plan", rev, 1, fail=True)
+        self.assertEqual(len((reviews / "rounds.jsonl").read_text().splitlines()), 1)
+        target.write_text("Personal annotation")
+        self.cmd(APP, "demo", "--reviews")
+        self.assertEqual(target.read_text(), "Personal annotation")
+        (reviews / "README.md").write_text("Preserve local index")
+        self.cmd(APP, "demo", "--reviews", fail=True)
+        self.assertEqual((reviews / "README.md").read_text(), "Preserve local index")
+
+    def test_markdown_legacy(self):
+        self.cmd(APP, "demo", "-p", "1", "--init")
+        self.record_review("plan", self.check_stage("plan"), 1)
+        self.cmd(APP, "demo", "--reviews")
+        self.check_stage("plan", passed=True)
+        page = self.local / "demo/reviews/planning/round-01.md"
+        self.assertIn("Not recorded", page.read_text())
+        self.assertIn("APPROVED", page.read_text())
 
     def test_review_worker_gate(self):
         tree, = self.prepare_workers(1)

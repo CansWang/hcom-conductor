@@ -10,6 +10,7 @@ from pathlib import Path
 import re
 import shlex
 import shutil
+import sqlite3
 import subprocess as sp
 import sys
 import tempfile
@@ -182,17 +183,26 @@ def review_revision(folder, stage):
     return digest.hexdigest()
 
 
-def review_state(folder, counts):
-    # A round is a linked exchange, not the number of people who voted.
+def review_history(folder):
     log = folder / "reviews/rounds.jsonl"
-    if log.is_symlink() or log.parent.is_symlink():
-        sys.exit("Refusing a linked review log")
+    if log.is_symlink() or log.parent.is_symlink() or (log.exists() and not log.is_file()):
+        sys.exit("Refusing an unsafe review log")
+    try:
+        return [json.loads(line) for line in log.read_bytes().splitlines()] if log.exists() else []
+    except ValueError:
+        sys.exit(f"Invalid JSON in {log}")
+
+
+def review_state(folder, counts, history=None):
+    # Keep every round for the archive, but count only the active final cycle.
+    log = folder / "reviews/rounds.jsonl"
+    if history is None:
+        history = review_history(folder)
     rows = {key: [] for key in counts}
     limit = review_limit(folder.parent)
     previous = 0
-    for number, line in enumerate(log.read_text().splitlines() if log.exists() else [], 1):
+    for number, row in enumerate(history, 1):
         try:
-            row = json.loads(line)
             stage = row["stage"]
             request, reply = row["request"], row["reply"]
             valid = (type(request) is int and type(reply) is int and previous < request < reply
@@ -240,25 +250,136 @@ def check_reviews(folder, counts, through):
             return
 
 
-def review_prompt(command, folder, counts, configured):
+STAGES = {"plan": "planning", "final": "final"}
+
+
+def exchange(folder, row):
+    """Read only the two cited messages from this feature's bus."""
+    db = folder / "bus/hcom.db"
+    if db.parent.is_symlink() or db.is_symlink() or not db.is_file():
+        sys.exit(f"Cannot record a review without the feature's HCOM database at {db}")
+    try:
+        conn = sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)
+        try:
+            messages = conn.execute(
+                "SELECT id, data FROM events WHERE type='message' AND id IN (?,?) ORDER BY id",
+                (row["request"], row["reply"])).fetchall()
+        finally:
+            conn.close()
+        result = {}
+        if len(messages) != 2:
+            raise ValueError("expected two message events")
+        for key, (event, data) in zip(("request_text", "comments"), messages):
+            text = json.loads(data)["text"]
+            if not isinstance(text, str) or not text.strip():
+                raise ValueError(f"missing text in event {event}")
+            result[key] = text
+        return result
+    except (sqlite3.Error, OverflowError, ValueError, KeyError, TypeError) as error:
+        sys.exit(f"Cannot read the cited HCOM messages from {db}: {error}")
+
+
+def round_page(row, label, number):
+    page = [f"# {label} review · Round {number:02d}",
+            f"**TL;DR** Claude lead **{row['lead']}** · Codex **{row['codex']}**",
+            "[All reviews](../README.md) · [Plan](../../PLAN.md) · [Status](../../STATUS.md)",
+            f"Reviewed revision `{row['revision']}` · HCOM #{row['request']} → #{row['reply']}"]
+    for title, key in (("Codex comments", "comments"), ("Claude lead assessment", "assessment"),
+                       ("Response", "response"), ("Resolution and open issues", "resolution"),
+                       ("Original review request", "request_text")):
+        body = row.get(key)
+        if not isinstance(body, str) or not body.strip():
+            body = "_Not recorded in this earlier exchange._"
+        page.extend([f"## {title}", "\n".join("> " + line for line in body.split("\n"))])
+    return "\n\n".join(page) + "\n"
+
+
+def replace_private(path, content):
+    with tempfile.NamedTemporaryFile(dir=path.parent, mode="w", encoding="utf-8", delete=False) as tmp:
+        tmp.write(content)
+    os.replace(tmp.name, path)
+
+
+def archive_reviews(folder, counts, new=None, *, quiet=False):
+    """Rebuild missing Markdown from the durable log, even after bus cleanup."""
+    reviews = folder / "reviews"
+    history = review_history(folder)
+    if new is not None:
+        fields = {"stage", "revision", "request", "reply", "lead", "codex",
+                  "assessment", "response", "resolution"}
+        if not isinstance(new, dict) or new.keys() != fields or any(
+                not isinstance(new[k], str) or not new[k].strip()
+                for k in ("assessment", "response", "resolution")):
+            sys.exit("Supply one review object containing " + ", ".join(sorted(fields)))
+        history.append(new)
+    current = review_state(folder, counts, history)
+    if new is not None:
+        if new["stage"] == "final":
+            check_reviews(folder, counts, "plan")
+        new.update(exchange(folder, new))
+
+    index = reviews / "README.md"
+    marker = "<!-- Generated by HCO from rounds.jsonl -->"
+    if index.is_symlink() or (index.exists() and (
+            not index.is_file() or not index.read_text(encoding="utf-8").startswith(marker))):
+        sys.exit(f"Preserving existing review index at {index}. Move it before generating a new one.")
+    lines = [marker, f"# {folder.name} reviews", "",
+             "**TL;DR** Open a round to read both assessments, the response and the resolution.", "",
+             "[Plan](../PLAN.md) · [Status](../STATUS.md)"]
+    pages = {}
+    for stage, directory in STAGES.items():
+        dest = reviews / directory
+        if dest.is_symlink() or (dest.exists() and not dest.is_dir()):
+            sys.exit(f"Unsafe review directory: {dest}")
+        dest.mkdir(exist_ok=True)
+        rows = [row for row in history if row["stage"] == stage]
+        label = directory.title()
+        lines.extend(["", f"## {label}", ""])
+        if not rows:
+            lines.append("No rounds recorded yet.")
+            continue
+        lines.extend(["| Round | Revision | Claude lead | Codex |", "| --- | --- | --- | --- |"])
+        for number, row in enumerate(rows, 1):
+            path = dest / f"round-{number:02d}.md"
+            old = " (superseded)" if number <= len(rows) - len(current[stage]) else ""
+            lines.append(f"| [{number:02d}]({directory}/{path.name}){old} | `{row['revision'][:12]}` "
+                         f"| {row['lead']} | {row['codex']} |")
+            if path.is_symlink() or (path.exists() and (not path.is_file() or row is new)):
+                sys.exit(f"Refusing to overwrite {path}")
+            if not path.exists():
+                pages[path] = round_page(row, label, number)
+    if new is not None:
+        log = reviews / "rounds.jsonl"
+        old = log.read_text(encoding="utf-8") if log.exists() else ""
+        replace_private(log, old + ("\n" if old and not old.endswith("\n") else "") + json.dumps(new) + "\n")
+    for path, content in pages.items():
+        replace_private(path, content)
+    replace_private(index, "\n".join(lines) + "\n")
+    if not quiet:
+        print(index)
+
+
+def review_prompt(command, folder, counts):
     text = (f"Required review rounds: planning {counts['plan']}, final {counts['final']}. "
             "A round is one distinct lead request and linked Codex verdict, with the lead's own assessment. "
             "Run every required round even after early approval. Use a fresh focus each time. "
             "Only pass a stage with both approvals on the latest revision and all findings resolved. "
             "Respect stricter repository limits. If blocked, escalate instead of declaring success. ")
-    if not configured:
-        return text
     limit = review_limit(folder.parent)
     if limit:
         text += f"At most {limit} rounds per stage. Escalate any remaining blockers at that limit. "
     return text + (
         f"Lead only: before each round run {command} --check-reviews plan or {command} --check-reviews final "
         "to obtain the revision before review. A blocked result is expected until the gate passes. "
-        "Include that revision in the request. After both assessments append one JSON line to "
-        f"{folder}/reviews/rounds.jsonl with stage (plan or final), revision (the reviewed value), "
-        "request and reply (actual integer HCOM event IDs in chronological order), "
-        "lead and codex (each APPROVED or CHANGES). Never fabricate or reuse receipts. "
-        "Record evidence and open issues separately in STATUS.md. A new plan round resets final progress. "
+        "Include that revision in the request. Codex must put all comments and its verdict in one reply. "
+        f"Lead: after EACH exchange pipe one JSON object via stdin to {command} --record-review. "
+        "Use exactly these keys: stage (plan or final), revision (reviewed hash), request and reply "
+        "(actual integer HCOM message event IDs in chronological order), lead and codex (each APPROVED "
+        "or CHANGES), assessment (your full independent findings), response (answer every comment), "
+        "resolution (actions, evidence and remaining issues, following up on prior rounds). "
+        "The command saves the original messages and your notes as linked Markdown. Never edit the log "
+        "directly. If recording fails, stop and report it. Run the stage check again after each round. "
+        "Link reviews/README.md and record evidence and open issues in STATUS.md. A new plan round resets final progress. "
         f"Require {command} --check-reviews plan before implementation and "
         f"{command} --check-reviews final before reporting completion. Never change the requirements. ")
 
@@ -334,7 +455,7 @@ def initialize(local, folder, goal):
             stream.write(template.replace("{name}", folder.name).replace("{goal}", goal or "Awaiting feature request."))
     if not status.exists():
         with status.open("x") as stream:
-            stream.write("# Progress\n\n**TL;DR** Awaiting planning and review.\n")
+            stream.write("# Progress\n\n**TL;DR** Awaiting planning and review.\n\n[Review history](reviews/README.md)\n")
 
 
 def connect(target):
@@ -382,6 +503,8 @@ def main():
     parser.add_argument("-f", "--final-reviews", type=int, metavar="N",
                         help="required final rounds before completion (default 1)")
     mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--record-review", action="store_true", help="save one review from JSON on stdin")
+    mode.add_argument("--reviews", action="store_true", help="refresh the Markdown review index and show its path")
     mode.add_argument("--check-reviews", choices=["plan", "final"], help="check recorded reviews and revision")
     mode.add_argument("--yolo", action="store_true",
                       help="DANGER: skip Claude permission checks and bypass Codex approvals and sandbox for this team")
@@ -395,14 +518,15 @@ def main():
     mode.add_argument("--worker", nargs=2, metavar=("TASK", "WORKTREE"), help="launch one fresh Claude worker for an approved task")
     args = parser.parse_intermixed_args()
     os.umask(0o077)
+    review_command = args.record_review or args.reviews or args.check_reviews
     setting_reviews = args.plan_reviews is not None or args.final_reviews is not None
     if setting_reviews:
         if any(n is not None and n < 1 for n in (args.plan_reviews, args.final_reviews)):
             parser.error("review counts must be positive integers")
-        if args.worker or args.install or args.list or args.view is not None or args.check_reviews:
+        if args.worker or args.install or args.list or args.view is not None or review_command:
             parser.error("set review counts when opening a feature or with --init")
-    if args.check_reviews and (args.goal is not None or args.max_workers is not None):
-        parser.error("--check-reviews takes only the feature and stage")
+    if review_command and (args.goal is not None or args.max_workers is not None):
+        parser.error("review commands take no goal or worker settings")
     if args.goal is not None and not args.goal.strip():
         parser.error("omit the task to open an idle team or supply a nonempty request")
     if args.max_workers is not None:
@@ -429,12 +553,25 @@ def main():
     session = session_name(root, args.project)
     target = "=" + session
     bus = folder / "bus"
-    if args.check_reviews:
-        if not (folder / "PLAN.md").is_file():
-            parser.error("review checks require an existing feature")
+    if review_command:
+        new = None
+        if local.is_symlink() or folder.is_symlink() or not (folder / "PLAN.md").is_file():
+            parser.error("review commands require an existing feature")
+        if not args.check_reviews:
+            if not ignored(root, folder / "reviews") or output("git", "-C", root, "ls-files", "--", folder / "reviews"):
+                parser.error("review records must be private and Git-ignored")
+            if args.record_review:
+                try:
+                    new = json.load(sys.stdin)
+                except ValueError:
+                    parser.error("--record-review expects one JSON object on stdin")
+                if not isinstance(new, dict):
+                    parser.error("expected a review object")
         with directory_lock(folder):
             counts, _ = review_counts(folder)
-            return check_reviews(folder, counts, args.check_reviews)
+            if args.check_reviews:
+                return check_reviews(folder, counts, args.check_reviews)
+            return archive_reviews(folder, counts, new)
     viewing = args.list or args.view is not None
     if viewing and (args.goal is not None or args.view == ""):
         parser.error("use a project name and view option without a goal")
@@ -464,6 +601,8 @@ def main():
         initialize(local, folder, args.goal)
         with directory_lock(folder):
             counts, configured = review_counts(folder, args.plan_reviews, args.final_reviews)
+            if not args.worker and not (folder / "reviews/README.md").exists():
+                archive_reviews(folder, counts, quiet=True)
             if args.max_workers is not None:
                 worker_limit(folder, args.max_workers)
         print(folder, flush=True)
@@ -480,7 +619,7 @@ def main():
             print("Team permissions:", "YOLO" if yolo else "default")
             print(worker_usage(folder, session)[2])
             counts, configured = review_counts(folder)
-            if configured:
+            if configured or (folder / "reviews/rounds.jsonl").exists():
                 progress = review_state(folder, counts)
                 print("Review rounds recorded:", ", ".join(
                     f"{s} {len(progress[s])}/{counts[s]}" for s in counts))
@@ -527,7 +666,7 @@ def main():
         lock = Path.home() / ".local/state/hcom-conductor"
         lock.mkdir(mode=0o700, parents=True, exist_ok=True)
         with directory_lock(lock), directory_lock(folder):
-            if configured:
+            if configured or (folder / "reviews/rounds.jsonl").exists():
                 check_reviews(folder, counts, "plan")
             tasks, available, summary = worker_usage(folder, session)
             if not available:
@@ -547,7 +686,7 @@ def main():
             sys.exit("Start from an interactive terminal or use --init")
         # Role context must not submit a user turn. Even a request to wait
         # would otherwise wake an agent and let it infer a task from the repo.
-        common += review_prompt(command, folder, counts, configured)
+        common += review_prompt(command, folder, counts)
         reviewer = common + ("You are the independent Codex reviewer. Stay idle until a user request or "
                              "a review request from the lead. Never initiate work from a project name or an old plan. "
                              "Independently critique the plan and later the integrated result, reply via HCOM, "
