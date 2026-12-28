@@ -1,0 +1,253 @@
+#!/usr/bin/env python3
+"""Open a feature in tmux. First launch sets up .hcom-local in the current Git checkout."""
+import argparse
+from contextlib import contextmanager
+import fcntl
+import hashlib
+import os
+from pathlib import Path
+import re
+import shlex
+import shutil
+import subprocess as sp
+import sys
+
+SOURCE = Path(__file__).resolve()
+LAUNCHER = Path(__file__).absolute()
+TEMPLATES = ("PLAN.template.md", "PROTOCOL.md", "README.md")
+
+
+def output(*args):
+    return sp.check_output(args, text=True).strip()
+
+
+def identifier(value):
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,62}", value):
+        raise argparse.ArgumentTypeError("use 1–63 letters, digits, underscores or hyphens, starting with a letter or digit")
+    return value
+
+
+def repository(directory):
+    return Path(output("git", "-C", directory, "rev-parse", "--show-toplevel"))
+
+
+def ignored(root, path):
+    result = sp.run(["git", "-C", root, "check-ignore", "-q", path])
+    if result.returncode not in (0, 1):
+        sys.exit(f"Could not verify Git exclusions for {path}")
+    return result.returncode == 0
+
+
+@contextmanager
+def setup_lock(local):
+    fd = os.open(local, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
+def bootstrap(root):
+    local = root / ".hcom-local"
+    if output("git", "-C", root, "ls-files", "--", ".hcom-local"):
+        sys.exit("Refusing to store private state under tracked .hcom-local files")
+    if local.is_symlink() or (local.exists() and not local.is_dir()):
+        sys.exit(f"Refusing unsafe project directory: {local}")
+    for name in TEMPLATES:
+        dest = local / name
+        if dest.is_symlink() or (dest.exists() and not dest.is_file()):
+            sys.exit(f"Refusing unsafe template: {dest}")
+
+    # Lock across concurrent first launches. Never write private state before
+    # verifying the rule. Preserve existing local excludes and line endings.
+    local.mkdir(mode=0o700, exist_ok=True)
+    with setup_lock(local):
+        if not ignored(root, local):
+            ignore = root / ".gitignore"
+            if ignore.is_symlink() or (ignore.exists() and not ignore.is_file()):
+                sys.exit(f"Refusing unsafe ignore file: {ignore}")
+            rule = b"/.hcom-local/"
+            with ignore.open("a+b") as stream:
+                stream.seek(0)
+                data = stream.read()
+                if rule not in data.splitlines():
+                    newline = b"\r\n" if b"\r\n" in data else b"\n"
+                    if data and not data.endswith(b"\n"):
+                        stream.write(newline)
+                    stream.write(rule + newline)
+        if not ignored(root, local):
+            sys.exit("Git still exposes .hcom-local. Check conflicting ignore rules.")
+        for name in TEMPLATES:
+            dest = local / name
+            if not dest.exists():
+                text = (SOURCE.parent / "templates" / name).read_text()
+                with dest.open("x") as stream:
+                    stream.write(text)
+
+
+def session_name(root, project):
+    # Distinguish clones and worktrees even if their folder and feature names match.
+    key = hashlib.sha256(os.fsencode(root)).hexdigest()[:12]
+    return f"hc-{key}-{project}"
+
+
+def initialize(local, folder, goal):
+    for path in [local, folder, *(folder / item for item in ("bus", "reviews", "reports"))]:
+        if path.is_symlink():
+            sys.exit(f"Refusing linked directory {path}")
+        path.mkdir(mode=0o700, exist_ok=True)
+    plan = folder / "PLAN.md"
+    status = folder / "STATUS.md"
+    if plan.is_symlink() or status.is_symlink():
+        sys.exit("Refusing linked project documents")
+    if plan.exists() and goal:
+        sys.exit(f"Existing plan preserved. Omit the goal to reopen {folder.name}.")
+    if not plan.exists():
+        template = (local / "PLAN.template.md").read_text()
+        with plan.open("x") as stream:
+            stream.write(template.replace("{name}", folder.name).replace("{goal}", goal or "Awaiting feature request."))
+    if not status.exists():
+        with status.open("x") as stream:
+            stream.write("# Progress\n\n**TL;DR** Awaiting planning and review.\n")
+
+
+def connect(target):
+    action = "switch-client" if os.environ.get("TMUX") else "attach-session"
+    os.execlp("tmux", "tmux", action, "-t", target)
+
+
+def view_project(target, role):
+    # Match whole names before passing a tmux-generated ID to the client.
+    rows = output("tmux", "list-windows", "-t", target, "-F",
+                  "#{window_id} #{window_index} #{window_active} #{window_name}").splitlines()
+    windows = [row.split(" ", 3) for row in rows]
+    if role:
+        name = {"claude": "lead", "codex": "review"}.get(role, role)
+        matches = [wid for wid, _, _, title in windows if title == name]
+        if len(matches) == 1:
+            connect(f"{target}:{matches[0]}")
+        print(f"No unique window for {role!r}. Available windows:", file=sys.stderr)
+    for _, index, active, title in windows:
+        label = {"lead": "Claude Code", "review": "Codex", "dashboard": "HCOM"}.get(title, "")
+        marker = "*" if active == "1" else " "
+        print(f"{marker} {index}  {title:<16} {label}".rstrip())
+    if role:
+        sys.exit(1)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("project", type=identifier, nargs="?")
+    parser.add_argument("goal", nargs="?", help="quoted feature request for a new project")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--install", metavar="REPO", type=Path, help="install in a Git checkout, preserving local templates")
+    mode.add_argument("--init", action="store_true", help="create files only")
+    mode.add_argument("-l", "--list", action="store_true", help="list open windows (* marks the current one)")
+    mode.add_argument("-v", "--view", metavar="ROLE", help="jump to claude, codex, dashboard or an exact window name such as work-A")
+    for role in ("claude", "codex", "dashboard"):
+        mode.add_argument("--" + role, dest="view", action="store_const", const=role,
+                          help=f"jump to {role} in a running project")
+    mode.add_argument("--worker", nargs=2, metavar=("TASK", "WORKTREE"), help="launch one fresh Claude worker for an approved task")
+    args = parser.parse_args()
+    os.umask(0o077)
+    if args.install is not None:
+        if args.project or args.goal is not None:
+            parser.error("use --install REPO alone")
+        root = repository(args.install)
+        bootstrap(root)
+        print(root / ".hcom-local")
+        return
+    if not args.project:
+        parser.error("provide a feature name or --install REPO")
+    # A checkout-local link keeps the original invocation working even when
+    # called by absolute path. A shared executable uses the current checkout.
+    parent = LAUNCHER.parent.resolve()
+    linked = LAUNCHER.is_symlink() and (parent / ".git").exists()
+    root = repository(parent if linked else Path.cwd())
+    local = root / ".hcom-local"
+    folder = local / args.project
+    session = session_name(root, args.project)
+    target = "=" + session
+    bus = folder / "bus"
+    viewing = args.list or args.view is not None
+    if viewing and (args.goal is not None or args.view == ""):
+        parser.error("use a project name and view option without a goal")
+    if args.worker and (args.goal is not None or not (folder / "PLAN.md").is_file()):
+        parser.error("--worker requires an existing project and no new goal")
+    if not viewing:
+        bootstrap(root)
+        if not ignored(root, folder / "PLAN.md"):
+            sys.exit("Refusing to create an unignored plan")
+        initialize(local, folder, args.goal)
+        print(folder, flush=True)
+        if args.init:
+            return
+    required = ("tmux",) if viewing else ("tmux", "hcom", "claude", "codex")
+    for cmd in required:
+        if not shutil.which(cmd):
+            sys.exit(f"Missing command: {cmd}")
+    active = sp.run(["tmux", "has-session", "-t", target], stderr=sp.DEVNULL).returncode == 0
+    if active and output("tmux", "show-environment", "-t", target, "HCOM_DIR") != f"HCOM_DIR={bus}":
+        sys.exit("Existing tmux session belongs to another project")
+    if viewing:
+        if not active:
+            sys.exit(f"No running session. Start it with {LAUNCHER} {args.project}")
+        return view_project(target, args.view)
+    common = (f"Project {args.project}. Read {local}/PROTOCOL.md before acting. "
+              f"Use {folder}/PLAN.md as the single source of truth and {folder}/STATUS.md for progress. ")
+    hcom = shutil.which("hcom")
+
+    def window(name, cwd, *argv):
+        sp.run(["tmux", "new-window", "-d", "-t", session + ":", "-n", name,
+                "-c", cwd, hcom, *argv], check=True)
+
+    if args.worker:
+        if not active:
+            sys.exit("Start the lead and reviewer first")
+        task, raw_path = args.worker
+        task = identifier(task)
+        tree = Path(raw_path).resolve(strict=True)
+        def git_at(where, *params):
+            return output("git", "-C", where, *params)
+        def shared(where):
+            return git_at(where, "rev-parse", "--path-format=absolute", "--git-common-dir")
+        if tree == root or git_at(tree, "rev-parse", "--show-toplevel") != str(tree) or shared(tree) != shared(root):
+            sys.exit("Use a separate Git worktree of this repository")
+        if git_at(tree, "status", "--porcelain"):
+            sys.exit("Worker needs a clean worktree")
+        name = "work-" + task
+        windows = output("tmux", "list-windows", "-t", target, "-F", "#{window_name}").splitlines()
+        paths = output("tmux", "list-panes", "-s", "-t", target, "-F", "#{pane_current_path}").splitlines()
+        if name in windows or str(tree) in paths:
+            sys.exit("Task window or workspace already active")
+        revision = git_at(root, "hash-object", folder / "PLAN.md")
+        prompt = common + (f"You are the fresh Claude worker for task {task} only. Plan blob {revision}. "
+                           "Confirm the lead's assignment, authorization and prerequisites in STATUS.md before edits. "
+                           "Stop and notify the lead if anything is missing. Never delegate.")
+        window(name, tree, "claude", "--run-here", "--tag", "work", "--hcom-prompt", prompt)
+        return
+
+    if not active:
+        if not sys.stdin.isatty():
+            sys.exit("Start from an interactive terminal or use --init")
+        reviewer = common + ("You are the independent Codex reviewer. Read the request, then await the lead's "
+                             "planning and final-review messages. Reply via HCOM. Do not edit files or delegate.")
+        lead = common + (f"You are the Claude Code lead. Coordinate with the review-tagged Codex here. "
+                         f"For approved tasks run {shlex.quote(str(LAUNCHER))} {args.project} --worker TASK WORKTREE. "
+                         "Begin with planning or recover existing progress. Trigger both independent final reviews.")
+        sp.run(["tmux", "new-session", "-d", "-s", session, "-n", "dashboard", "-c", root,
+                "-e", f"HCOM_DIR={bus}", "-e", "HCOM_AUTO_TRUST_WORKSPACE=0",
+                "-e", f"PATH={os.environ['PATH']}", shlex.quote(hcom)], check=True)
+        window("review", root, "codex", "--run-here", "--tag", "review",
+               "-c", "sandbox_workspace_write.network_access=false", "--hcom-prompt", reviewer)
+        window("lead", root, "claude", "--run-here", "--tag", "lead", "--hcom-prompt", lead)
+        sp.run(["tmux", "select-window", "-t", session + ":lead"], check=True)
+    connect(target)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, sp.CalledProcessError, argparse.ArgumentTypeError) as error:
+        sys.exit(str(error))

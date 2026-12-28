@@ -1,0 +1,25 @@
+# {name}
+
+**TL;DR** {goal}
+
+## Requirements
+
+Capture the original request, constraints, exclusions and observable acceptance criteria.
+
+## Design and decisions
+
+Identify the base commit, current behavior, affected callers, interfaces, data contracts,
+risks, alternatives and validation. Record approvals in STATUS.md so they do not alter this revision.
+
+## Execution order
+
+Give each task a unique identifier. Specify inputs, outputs, allowed changes, prerequisites
+and exact checks. Mark tasks safe for parallel work and explain any shared resources.
+Describe the integration order and when a dependent worker can start.
+
+| Task | Depends on | Deliverable | Allowed files | Verification |
+| --- | --- | --- | --- | --- |
+
+## Final review
+
+Define the end-to-end checks, failure cases and evidence that both reviewers should inspect.
