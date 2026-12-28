@@ -4,6 +4,7 @@ import argparse
 from contextlib import contextmanager
 import fcntl
 import hashlib
+import json
 import os
 from pathlib import Path
 import re
@@ -114,6 +115,152 @@ def worker_limit(folder, requested=None):
     if limit < 0:
         sys.exit(f"Invalid worker limit in {path}. Reset with --init -j N.")
     return limit
+
+
+def review_limit(local):
+    path = local / ".review-limit"
+    if path.is_symlink() or (path.exists() and not path.is_file()):
+        sys.exit(f"Unsafe review limit: {path}")
+    if path.exists():
+        value = path.read_text().strip()
+        if not re.fullmatch("[1-9][0-9]*", value):
+            sys.exit(f"Invalid review limit: {path}")
+        return int(value)
+
+
+def review_counts(folder, plan=None, final=None):
+    path = folder / "reviews/required.json"
+    if path.parent.is_symlink() or path.is_symlink():
+        sys.exit("Refusing linked review settings")
+    counts = {"plan": 1, "final": 1}
+    configured = path.exists()
+    if configured:
+        try:
+            saved = json.loads(path.read_text())
+        except ValueError:
+            sys.exit(f"Invalid review settings in {path}")
+        if not isinstance(saved, dict) or saved.keys() != counts.keys() or any(
+                type(n) is not int or n < 1 for n in saved.values()):
+            sys.exit(f"Invalid review settings in {path}")
+        counts.update(saved)
+    for stage, value in (("plan", plan), ("final", final)):
+        if value is not None:
+            counts[stage] = value
+    limit = review_limit(folder.parent)
+    if limit and max(counts.values()) > limit:
+        sys.exit(f"Review counts exceed the repository limit of {limit} rounds per stage")
+    if plan is not None or final is not None:
+        with tempfile.NamedTemporaryFile(dir=path.parent, mode="w", delete=False) as tmp:
+            print(json.dumps(counts), file=tmp)
+        os.replace(tmp.name, path)
+        configured = True
+    return counts, configured
+
+
+def review_revision(folder, stage):
+    # Bind planning to the plan, and final reviews to the integrated contents
+    # including staged, unstaged and untracked files outside ignored local state.
+    root = folder.parent.parent
+    plan = output("git", "-C", root, "hash-object", folder / "PLAN.md")
+    if stage == "plan":
+        return plan
+    digest = hashlib.sha256(plan.encode())
+    def files(*args):
+        return sp.check_output(["git", "-C", root, "ls-files", "-z", *args])
+    digest.update(files("--stage"))
+    changed = files("--modified", "--others", "--exclude-standard").split(b"\0")
+    for name in sorted(set(changed) - {b""}):
+        path = root / os.fsdecode(name)
+        digest.update(name + b"\0")
+        if path.is_symlink():
+            digest.update(b"link:" + os.readlink(os.fsencode(path)))
+        elif path.is_file():
+            digest.update(str(path.stat().st_mode).encode())
+            digest.update(output("git", "-C", root, "hash-object", "--no-filters", "--", path).encode())
+        else:
+            digest.update(b"absent-or-submodule")
+    return digest.hexdigest()
+
+
+def review_state(folder, counts):
+    # A round is a linked exchange, not the number of people who voted.
+    log = folder / "reviews/rounds.jsonl"
+    if log.is_symlink() or log.parent.is_symlink():
+        sys.exit("Refusing a linked review log")
+    rows = {key: [] for key in counts}
+    limit = review_limit(folder.parent)
+    previous = 0
+    for number, line in enumerate(log.read_text().splitlines() if log.exists() else [], 1):
+        try:
+            row = json.loads(line)
+            stage = row["stage"]
+            request, reply = row["request"], row["reply"]
+            valid = (type(request) is int and type(reply) is int and previous < request < reply
+                     and row["lead"] in ("APPROVED", "CHANGES")
+                     and row["codex"] in ("APPROVED", "CHANGES")
+                     and re.fullmatch("(?:[0-9a-f]{40}|[0-9a-f]{64})", row["revision"]))
+            if not valid:
+                raise ValueError
+            if stage == "plan":
+                rows["final"].clear()
+            elif stage == "final" and not approved(rows["plan"], 1):
+                sys.exit(f"Premature final review at {log} line {number}")
+            rows[stage].append(row)
+            if limit and len(rows[stage]) > limit:
+                sys.exit(f"Repository review limit exceeded for {stage}. Escalate to the user.")
+            previous = reply
+        except (ValueError, TypeError, KeyError):
+            sys.exit(f"Invalid, repeated or out-of-order review at {log} line {number}")
+    return rows
+
+
+def approved(rounds, required):
+    return len(rounds) >= required and rounds[-1]["lead"] == rounds[-1]["codex"] == "APPROVED"
+
+
+def check_reviews(folder, counts, through):
+    rows = review_state(folder, counts)
+    for stage in ("plan", "final"):
+        revision = review_revision(folder, stage)
+        rounds = rows[stage]
+        last = rounds[-1] if rounds else None
+        print(f"{stage}: {len(rounds)}/{counts[stage]} required rounds, current revision {revision}", flush=True)
+        limit = review_limit(folder.parent)
+        if limit and len(rounds) >= limit and (
+                not approved(rounds, counts[stage]) or last["revision"] != revision):
+            sys.exit(f"Blocked: {stage} reached the repository limit of {limit}. Escalate to the user.")
+        if not last or last["revision"] != revision:
+            sys.exit(f"Blocked: {stage} needs a review of the current revision.")
+        if not approved(rounds, 1):
+            sys.exit(f"Blocked: {stage} has outstanding changes.")
+        if len(rounds) < counts[stage]:
+            sys.exit(f"Blocked: more {stage} rounds required despite early approval.")
+        if through == stage:
+            print(f"{stage} review requirements met.")
+            return
+
+
+def review_prompt(command, folder, counts, configured):
+    text = (f"Required review rounds: planning {counts['plan']}, final {counts['final']}. "
+            "A round is one distinct lead request and linked Codex verdict, with the lead's own assessment. "
+            "Run every required round even after early approval. Use a fresh focus each time. "
+            "Only pass a stage with both approvals on the latest revision and all findings resolved. "
+            "Respect stricter repository limits. If blocked, escalate instead of declaring success. ")
+    if not configured:
+        return text
+    limit = review_limit(folder.parent)
+    if limit:
+        text += f"At most {limit} rounds per stage. Escalate any remaining blockers at that limit. "
+    return text + (
+        f"Lead only: before each round run {command} --check-reviews plan or {command} --check-reviews final "
+        "to obtain the revision before review. A blocked result is expected until the gate passes. "
+        "Include that revision in the request. After both assessments append one JSON line to "
+        f"{folder}/reviews/rounds.jsonl with stage (plan or final), revision (the reviewed value), "
+        "request and reply (actual integer HCOM event IDs in chronological order), "
+        "lead and codex (each APPROVED or CHANGES). Never fabricate or reuse receipts. "
+        "Record evidence and open issues separately in STATUS.md. A new plan round resets final progress. "
+        f"Require {command} --check-reviews plan before implementation and "
+        f"{command} --check-reviews final before reporting completion. Never change the requirements. ")
 
 
 def cpu_slots(root=Path("/sys/fs/cgroup"), membership=Path("/proc/self/cgroup")):
@@ -230,7 +377,12 @@ def main():
     parser.add_argument("goal", nargs="?", help="quoted feature request for a new project")
     parser.add_argument("-j", "--max-workers", type=int, metavar="N",
                         help="save this feature's worker cap (default 3, zero pauses new workers)")
+    parser.add_argument("-p", "--plan-reviews", type=int, metavar="N",
+                        help="required planning rounds before implementation (default 1)")
+    parser.add_argument("-f", "--final-reviews", type=int, metavar="N",
+                        help="required final rounds before completion (default 1)")
     mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--check-reviews", choices=["plan", "final"], help="check recorded reviews and revision")
     mode.add_argument("--yolo", action="store_true",
                       help="DANGER: skip Claude permission checks and bypass Codex approvals and sandbox for this team")
     mode.add_argument("--install", metavar="REPO", type=Path, help="install in a Git checkout, preserving local templates")
@@ -243,6 +395,14 @@ def main():
     mode.add_argument("--worker", nargs=2, metavar=("TASK", "WORKTREE"), help="launch one fresh Claude worker for an approved task")
     args = parser.parse_intermixed_args()
     os.umask(0o077)
+    setting_reviews = args.plan_reviews is not None or args.final_reviews is not None
+    if setting_reviews:
+        if any(n is not None and n < 1 for n in (args.plan_reviews, args.final_reviews)):
+            parser.error("review counts must be positive integers")
+        if args.worker or args.install or args.list or args.view is not None or args.check_reviews:
+            parser.error("set review counts when opening a feature or with --init")
+    if args.check_reviews and (args.goal is not None or args.max_workers is not None):
+        parser.error("--check-reviews takes only the feature and stage")
     if args.goal is not None and not args.goal.strip():
         parser.error("omit the task to open an idle team or supply a nonempty request")
     if args.max_workers is not None:
@@ -269,26 +429,42 @@ def main():
     session = session_name(root, args.project)
     target = "=" + session
     bus = folder / "bus"
+    if args.check_reviews:
+        if not (folder / "PLAN.md").is_file():
+            parser.error("review checks require an existing feature")
+        with directory_lock(folder):
+            counts, _ = review_counts(folder)
+            return check_reviews(folder, counts, args.check_reviews)
     viewing = args.list or args.view is not None
     if viewing and (args.goal is not None or args.view == ""):
         parser.error("use a project name and view option without a goal")
     if args.worker and (args.goal is not None or not (folder / "PLAN.md").is_file()):
         parser.error("--worker requires an existing project and no new goal")
-    active = not args.init and sp.run(["tmux", "has-session", "-t", target],
-                                      stderr=sp.DEVNULL).returncode == 0
+    active = (not args.init or (setting_reviews and shutil.which("tmux"))) and sp.run(
+        ["tmux", "has-session", "-t", target], stderr=sp.DEVNULL).returncode == 0
+    if active and setting_reviews:
+        current, configured = review_counts(folder)
+        if (not configured or args.plan_reviews not in (None, current["plan"])
+                or args.final_reviews not in (None, current["final"])):
+            parser.error("review settings are fixed while a team is running. Exit the team before changing them")
     yolo = team_mode(target, bus) if active else args.yolo
     if args.yolo and not yolo:
         parser.error("cannot change permissions on a running team. Exit that team before starting with --yolo")
     if yolo:
         print("WARNING: YOLO team. Claude skips permission checks. Codex bypasses approvals and its sandbox. "
               "Use only in an externally isolated environment.", file=sys.stderr, flush=True)
+    if setting_reviews:
+        limit = review_limit(local)
+        if limit and max(args.plan_reviews or 1, args.final_reviews or 1) > limit:
+            parser.error(f"review counts exceed the repository limit of {limit} rounds per stage")
     if not viewing:
         bootstrap(root)
         if not ignored(root, folder / "PLAN.md"):
             sys.exit("Refusing to create an unignored plan")
         initialize(local, folder, args.goal)
-        if args.max_workers is not None:
-            with directory_lock(folder):
+        with directory_lock(folder):
+            counts, configured = review_counts(folder, args.plan_reviews, args.final_reviews)
+            if args.max_workers is not None:
                 worker_limit(folder, args.max_workers)
         print(folder, flush=True)
         if args.init:
@@ -303,7 +479,15 @@ def main():
         if args.list:
             print("Team permissions:", "YOLO" if yolo else "default")
             print(worker_usage(folder, session)[2])
+            counts, configured = review_counts(folder)
+            if configured:
+                progress = review_state(folder, counts)
+                print("Review rounds recorded:", ", ".join(
+                    f"{s} {len(progress[s])}/{counts[s]}" for s in counts))
+            else:
+                print("Review rounds required: plan 1, final 1 (agent instructions)")
         return view_project(target, args.view)
+    command = f"{shlex.quote(str(LAUNCHER))} {args.project}"
     common = (f"Project {args.project}. Once assigned, read {local}/PROTOCOL.md before acting. "
               f"Use {folder}/PLAN.md as the single source of truth and {folder}/STATUS.md for progress. "
               "Permission settings do not expand task scope or grant required user approvals. ")
@@ -343,6 +527,8 @@ def main():
         lock = Path.home() / ".local/state/hcom-conductor"
         lock.mkdir(mode=0o700, parents=True, exist_ok=True)
         with directory_lock(lock), directory_lock(folder):
+            if configured:
+                check_reviews(folder, counts, "plan")
             tasks, available, summary = worker_usage(folder, session)
             if not available:
                 sys.exit(f"{summary}. No worker started. Leave {task} pending and retry when a slot opens.")
@@ -361,11 +547,11 @@ def main():
             sys.exit("Start from an interactive terminal or use --init")
         # Role context must not submit a user turn. Even a request to wait
         # would otherwise wake an agent and let it infer a task from the repo.
+        common += review_prompt(command, folder, counts, configured)
         reviewer = common + ("You are the independent Codex reviewer. Stay idle until a user request or "
                              "a review request from the lead. Never initiate work from a project name or an old plan. "
                              "Independently critique the plan and later the integrated result, reply via HCOM, "
                              "then wait. Do not edit files or delegate.")
-        command = f"{shlex.quote(str(LAUNCHER))} {args.project}"
         lead = common + (f"You are the Claude Code lead. Coordinate with the review-tagged Codex here. "
                          "Wait for an explicit user task or instruction to resume. Before that, do not inspect "
                          "files, infer tasks, send messages, plan, or launch workers. A question alone is not a task. "

@@ -56,6 +56,28 @@ Use `| bash -s -- --shell zsh` to override detection, or `| bash -s -- --no-modi
 
 Sign in to Claude Code and Codex before starting a session. Existing `hcom-project` installations also support the examples above using the longer command name.
 
+## Set review rounds
+
+**TL;DR** Run this from your Git checkout for two planning rounds, three final rounds and up to two workers. The team waits for your task.
+
+```sh
+hco demo -p 2 -f 3 -j 2
+```
+
+Use `-p` (`--plan-reviews`) and `-f` (`--final-reviews`) independently. Each defaults to one and accepts positive integers. Either flag turns on recorded checks for both stages. Settings persist per feature under `.hcom-local/demo/reviews/required.json`. Omitted settings keep their saved values. Exit the team before changing them. Use `--init` to save settings without starting agents. A checkout may set a maximum per stage in `.hcom-local/.review-limit`.
+
+One round includes the lead's assessment and a distinct Codex response to a linked review request. Early approval never skips remaining rounds. Change requests count as rounds, but both reviewers must approve the latest version to pass. If fixes require extra reviews, the repository's limit still applies. At the limit the lead reports blockers. Use a separate feature name for a new task.
+
+```sh
+hco demo -l                       # recorded progress in a running team
+hco demo --check-reviews plan     # required before worker launch
+hco demo --check-reviews final    # includes the plan check
+```
+
+The lead runs the checks before and after each review. A check prints the current revision and exits with a nonzero status while blocked. The planning revision identifies PLAN.md. The final revision also covers the Git index, tracked changes and non-ignored untracked files. Ignored artifacts and changes inside submodules need separate evidence. A new planning round resets final progress.
+
+The lead appends one JSON object per exchange to `reviews/rounds.jsonl` in the feature folder. Each record contains `stage` (`plan` or `final`), `revision`, integer HCOM event IDs `request` and `reply` in increasing order, and verdicts `lead` and `codex` (each `APPROVED` or `CHANGES`). The launcher checks the records and blocks premature worker launches. It trusts the recorded messages. The lead is instructed to wait for the final check before declaring completion. Features without saved review settings use agent instructions for both stages.
+
 ## Limit parallel workers
 
 **TL;DR** The lead can start up to three Claude workers per feature by default. Use `-j N` or `--max-workers N` to choose a lower or higher ceiling. A new feature starts with zero workers.
@@ -113,7 +135,7 @@ After approval and once dependencies are met, the lead can send a task to an exi
 hco demo --worker A /absolute/path/to/worktree
 ```
 
-A worker receives the plan path and revision in a fresh session. The launcher checks the worktree and active windows for that feature. Plan approval, dependencies, review behavior and completion reporting rely on agent instructions. The launcher does not enforce permissions or isolate filesystem access. Coordinate overlapping edits across features. The launcher disables HCOM workspace auto-trust and requests that the Codex workspace-write network override stay disabled.
+A worker receives the plan path and revision in a fresh session. The launcher checks the worktree and active windows for that feature. Beyond the [configured review checks](#set-review-rounds), approvals, dependencies and completion reporting rely on agent instructions. The launcher does not enforce permissions or isolate filesystem access. Coordinate overlapping edits across features. The launcher disables HCOM workspace auto-trust and requests that the Codex workspace-write network override stay disabled.
 
 ## Verification
 

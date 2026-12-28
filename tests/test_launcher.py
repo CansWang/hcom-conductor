@@ -282,6 +282,103 @@ time.sleep(45)
             time.sleep(.01)
         self.fail(f"Worker did not start in {tree}")
 
+    def test_review_options(self):
+        for args in [("-p", "0"), ("-f", "-1"), ("-p", "two"), ("-f", "2", "--list"),
+                     ("-p", "2", "--check-reviews", "plan"), ("--check-reviews", "final")]:
+            self.cmd(APP, "demo", *args, fail=True)
+        self.assertFalse(self.local.exists())
+        self.cmd(APP, "demo", "--init", "--plan-reviews", "2", "-j", "2")
+        path = self.local / "demo/reviews/required.json"
+        self.assertEqual(json.loads(path.read_text()), {"plan": 2, "final": 1})
+        self.cmd(APP, "demo", "--final-reviews", "3", "--init")
+        self.cmd(APP, "demo", "--init")
+        self.assertEqual(json.loads(path.read_text()), {"plan": 2, "final": 3})
+        self.cmd("git", "check-ignore", "-q", path)
+        self.cmd(APP, "other", "--init")
+        self.assertFalse((self.local / "other/reviews/required.json").exists())
+        path.write_text('{"plan": true, "final": 3}')
+        self.cmd(APP, "demo", "--init", fail=True)
+
+    def check_stage(self, stage, passed=False):
+        output = self.cmd(APP, "demo", "--check-reviews", stage, fail=not passed)
+        self.assertIn(stage + ":", output)
+        return output.split("current revision ")[-1].split()[0]
+
+    def record_review(self, stage, revision, event, lead="APPROVED", codex="APPROVED"):
+        with (self.local / "demo/reviews/rounds.jsonl").open("a") as log:
+            print(json.dumps(dict(stage=stage, revision=revision, request=event,
+                                  reply=event+1, lead=lead, codex=codex)), file=log)
+
+    def test_review_worker_gate(self):
+        tree, = self.prepare_workers(1)
+        self.attach(self.repo, "-p", "2", "-f", "3", "-j", "1", "--yolo")
+        for args in self.team_calls(3):
+            if "lead" in args or "review" in args:
+                self.assertIn("planning 2, final 3", args[-1])
+                self.assertNotIn("--hcom-prompt", args)
+        self.cmd(APP, "demo", "-p", "1", "--init", fail=True)
+        self.cmd(APP, "demo", "-f", "1", fail=True)
+        revision = self.check_stage("plan")
+        self.record_review("plan", revision, 1)
+        self.assertIn("plan 1/2, final 0/3", self.cmd(APP, "demo", "-l"))
+        self.cmd(APP, "demo", "--worker", "A", tree, fail=True)
+        self.record_review("plan", revision, 3, codex="CHANGES")
+        self.cmd(APP, "demo", "--worker", "A", tree, fail=True)
+        self.record_review("plan", revision, 5)
+        (self.local / "demo/PLAN.md").write_text("Changed after review")
+        self.cmd(APP, "demo", "--worker", "A", tree, fail=True)
+        self.record_review("plan", self.check_stage("plan"), 7)
+        self.cmd(APP, "demo", "--worker", "A", tree)
+        self.wait_for_worker(tree)
+
+    def test_final_reviews(self):
+        self.cmd(APP, "demo", "--init", "-f", "2")
+        plan = self.check_stage("plan")
+        self.record_review("plan", plan, 1)
+        before = self.check_stage("final")
+        self.record_review("final", before, 3)
+        self.assertEqual(before, self.check_stage("final"))
+        self.record_review("final", before, 5, lead="CHANGES")
+        self.check_stage("final")
+        source = self.repo / "new file"
+        source.write_text("fixed")
+        after = self.check_stage("final")
+        self.assertNotEqual(before, after)
+        self.record_review("final", after, 7)
+        self.check_stage("final", passed=True)
+        self.cmd("git", "add", source)
+        staged = self.check_stage("final")
+        self.record_review("final", staged, 9)
+        self.check_stage("final", passed=True)
+        source.write_text("unstaged edit")
+        current = self.check_stage("final")
+        self.record_review("final", current, 11)
+        self.check_stage("final", passed=True)
+        self.record_review("plan", plan, 13)
+        self.assertIn("final: 0/2", self.cmd(APP, "demo", "--check-reviews", "final", fail=True))
+
+    def test_review_records_and_limit(self):
+        self.cmd(APP, "demo", "--init")
+        (self.local / ".review-limit").write_text("3")
+        self.cmd(APP, "demo", "--init", "-p", "4", fail=True)
+        self.cmd(APP, "demo", "--init", "-f", "4", fail=True)
+        self.cmd(APP, "demo", "--init", "-p", "2")
+        rev = self.check_stage("plan")
+        log = self.local / "demo/reviews/rounds.jsonl"
+        self.record_review("final", rev, 1)
+        self.cmd(APP, "demo", "--check-reviews", "final", fail=True)
+        log.unlink()
+        self.record_review("plan", rev, 1)
+        first = log.read_text()
+        self.record_review("plan", rev, 1)
+        self.cmd(APP, "demo", "--check-reviews", "plan", fail=True)
+        log.write_text(first)
+        self.record_review("plan", rev, 3, codex="CHANGES")
+        self.record_review("plan", rev, 5, lead="CHANGES")
+        self.check_stage("plan")
+        self.record_review("plan", rev, 7)
+        self.cmd(APP, "demo", "--check-reviews", "plan", fail=True)
+
     def test_worker_limit_options(self):
         self.cmd(APP, "demo", "--max-workers", "-1", "--init", fail=True)
         self.cmd(APP, "demo", "-j", "abc", "--init", fail=True)
