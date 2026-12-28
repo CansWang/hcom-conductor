@@ -6,6 +6,8 @@ HCO (HCOM Conductor) launches and coordinates agents. HCOM carries their message
 
 This is a design review. The proposed changes and checks below are future work. The [current workflow](../templates/PROTOCOL.md) remains in force.
 
+See the [LUT2SV team retrospective](lut2sv-retrospective.md) for a live example of reviewer replacement, intentional waits and recovery after approval.
+
 ## Findings at a glance
 
 **TL;DR** Address incorrect approvals first. P0 means a correctness risk, P1 means a recovery risk and P2 means a further improvement.
