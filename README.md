@@ -30,6 +30,23 @@ hco demo "Describe the result you want"
 
 First launch finds the checkout root, creates `.hcom-local/` and appends a single `/.hcom-local/` rule to the root `.gitignore` if Git does not already ignore the folder. The rule is visible to Git. Project state stays private to this checkout unless explicitly added. Existing local exclusions, plans and customized templates are preserved. The launcher refuses tracked project state. To prepare a feature without starting any agents, use `hco demo --init`.
 
+## Limit parallel workers
+
+**TL;DR** The lead can start up to three Claude workers per feature by default. Use `-j N` or `--max-workers N` to choose a lower or higher ceiling. A new feature starts with zero workers.
+
+```bash
+hco demo -j 2           # Open or resume with a two-worker cap
+hco demo -l             # Show usage, remaining slots and open windows
+hco demo --init -j 0    # Pause new workers without attaching
+hco demo --init -j 2    # Allow up to two workers again
+```
+
+The setting stays in `.hcom-local/demo/max-workers`. Reducing it leaves existing workers running. A worker still occupies a slot while idle. Preserve its output and exit the session when done. The lead, reviewer and dashboard use no worker slots.
+
+Conductor checks both the feature cap and the total number of workers across features on the same tmux server. The second ceiling uses the launching process's allowed logical processors and any visible Linux cgroup v2 CPU quotas, rounded down with at least one slot. These are session counts. They do not limit threads inside a worker, account for other programs, or cover independent tmux servers.
+
+If either limit is full, `--worker` exits with an explanation. The lead tracks pending tasks in `STATUS.md` and retries when capacity is available. There is no background queue. Direct launches outside Conductor bypass these checks.
+
 ## Monitor and reconnect
 
 **TL;DR** Omit the request to reattach. To choose a running window, use a role flag. Monitoring commands never start agents.

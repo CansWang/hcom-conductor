@@ -4,12 +4,14 @@ import json
 import os
 from pathlib import Path
 import pty
+import runpy
 import shlex
 import shutil
 import subprocess as sp
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 
 APP = Path(__file__).resolve().parents[1] / "hcom-project"
 
@@ -186,3 +188,109 @@ time.sleep(45)
             if args:
                 self.assertIn("--run-here", args)
                 self.assertIn(str(Path(bus).parent / "PLAN.md"), args[-1])
+
+    def prepare_workers(self, count):
+        self.start_tmux()
+        self.cmd("git", "-c", "user.name=Test", "-c", "user.email=test@example.org",
+                 "commit", "--allow-empty", "-qm", "baseline")
+        trees = [self.base / f"worker-{n}" for n in range(count)]
+        for n, tree in enumerate(trees):
+            self.cmd("git", "worktree", "add", "-qb", f"task{n}", tree)
+        return trees
+
+    def wait_for_worker(self, tree):
+        # tmux can return before the worker has opened its log. Confirm startup
+        # before closing the window or letting fixture cleanup remove the log.
+        calls = self.base / "calls"
+        for _ in range(200):
+            if calls.exists() and any(line.startswith("[" + json.dumps(str(tree)) + ",")
+                                      for line in calls.read_text().splitlines()):
+                return
+            time.sleep(.01)
+        self.fail(f"Worker did not start in {tree}")
+
+    def test_worker_limit_options(self):
+        self.cmd(APP, "demo", "--max-workers", "-1", "--init", fail=True)
+        self.cmd(APP, "demo", "-j", "abc", "--init", fail=True)
+        self.cmd(APP, "demo", "--list", "-j", "5", fail=True)
+        self.cmd(APP, "demo", "--worker", "A", self.repo, "-j", "5", fail=True)
+        self.assertFalse(self.local.exists())
+        self.cmd(APP, "demo", "--max-workers", "2", "Feature request", "--init")
+        self.assertIn("Feature request", (self.local / "demo/PLAN.md").read_text())
+        self.cmd(APP, "demo", "--init")
+        limit = self.local / "demo/max-workers"
+        self.assertEqual(limit.read_text().strip(), "2")
+        self.cmd("git", "check-ignore", "-q", limit)
+        self.assertFalse((self.local / "other/max-workers").exists())
+        limit.unlink()
+        limit.symlink_to(self.ignore)
+        self.cmd(APP, "demo", "-j", "0", "--init", fail=True)
+        self.assertEqual(self.ignore.read_text(), "/.hcom-local/\n")
+
+    def test_cpu_quota(self):
+        slots = runpy.run_path(str(APP))["cpu_slots"]
+        root = self.base / "cgroup"
+        leaf = root / "group/child"
+        leaf.mkdir(parents=True)
+        membership = self.base / "membership"
+        membership.write_text("0::/group/child\n")
+        with patch("os.sched_getaffinity", return_value=set(range(8))):
+            self.assertEqual(slots(root, membership), 8)
+            (leaf / "cpu.max").write_text("max 100000\n")
+            (leaf.parent / "cpu.max").write_text("250000 100000\n")
+            self.assertEqual(slots(root, membership), 2)
+            (leaf / "cpu.max").write_text("50000 100000\n")
+            self.assertEqual(slots(root, membership), 1)
+
+    def test_last_slot_race_and_release(self):
+        trees = self.prepare_workers(2)
+        session, _ = self.attach(self.repo, "--max-workers", "1")
+        self.assertIn("Workers: 0/1", self.cmd(APP, "demo", "-l"))
+
+        def request(n):
+            return sp.run([APP, "demo", "--worker", str(n), trees[n]], cwd=self.repo,
+                          env=self.env, capture_output=True, text=True, timeout=10)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(request, range(2)))
+        self.assertEqual(sorted(r.returncode for r in results), [0, 1], results)
+        pending = next(i for i, r in enumerate(results) if r.returncode)
+        self.wait_for_worker(trees[1-pending])
+        self.assertIn("No worker started", results[pending].stderr)
+        self.assertIn("Workers: 1/1", self.cmd(APP, "demo", "-l"))
+        self.cmd("tmux", "rename-window", "-t", f"{session}:work-{1-pending}", "renamed")
+        self.assertIn("No worker started", request(pending).stderr)
+        self.cmd(APP, "demo", "--init", "-j", "0")
+        self.assertIn("Workers: 1/0", self.cmd(APP, "demo", "-l"))
+        self.cmd("tmux", "kill-window", "-t", session + ":renamed")
+        self.assertIn("Workers: 0/0", self.cmd(APP, "demo", "-l"))
+        self.assertIn("No worker started", request(pending).stderr)
+        self.cmd(APP, "demo", "--init", "-j", "1")
+        self.assertEqual(request(pending).returncode, 0)
+        self.wait_for_worker(trees[pending])
+        self.assertIn("Workers: 1/1", self.cmd(APP, "demo", "-l"))
+        leader = next(args[-1] for _, _, args in map(json.loads, (self.base / "calls").read_text().splitlines())
+                      if "lead" in args)
+        self.assertIn("initial feature limit is 1", leader)
+        self.assertIn("Never change or bypass", leader)
+
+    def test_shared_cpu_limit(self):
+        first, = self.prepare_workers(1)
+        session, _ = self.attach(self.repo)
+        self.assertIn("Workers: 0/3", self.cmd(APP, "demo", "--list"))
+        self.cmd(APP, "demo", "--worker", "A", first)
+        other = self.base / "other"
+        self.cmd("git", "init", "-q", other)
+        self.attach(other, "-j", "8")
+        self.cmd("git", "-c", "user.name=Test", "-c", "user.email=test@example.org",
+                 "commit", "--allow-empty", "-qm", "other baseline", cwd=other)
+        other_tree = self.base / "other-task"
+        self.cmd("git", "worktree", "add", "-qb", "other-task", other_tree, cwd=other)
+        one_cpu = ["python3", "-c", "import os,sys; os.sched_setaffinity(0, {min(os.sched_getaffinity(0))}); "
+                   "os.execv(sys.argv[1], sys.argv[1:])", str(APP), "demo"]
+        usage = self.cmd(*one_cpu, "-l", cwd=other)
+        self.assertIn("0/8 in this feature, 1/1 CPU slots", usage)
+        self.cmd(*one_cpu, "--worker", "B", other_tree, cwd=other, fail=True)
+        self.cmd("tmux", "kill-window", "-t", session + ":work-A")
+        self.cmd(*one_cpu, "--worker", "B", other_tree, cwd=other)
+        self.wait_for_worker(other_tree)
+        self.assertIn("1/8 in this feature, 1/1 CPU slots", self.cmd(*one_cpu, "-l", cwd=other))

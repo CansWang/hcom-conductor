@@ -11,10 +11,12 @@ import shlex
 import shutil
 import subprocess as sp
 import sys
+import tempfile
 
 SOURCE = Path(__file__).resolve()
 LAUNCHER = Path(__file__).absolute()
 TEMPLATES = ("PLAN.template.md", "PROTOCOL.md", "README.md")
+DEFAULT_WORKERS = 3
 
 
 def output(*args):
@@ -39,7 +41,7 @@ def ignored(root, path):
 
 
 @contextmanager
-def setup_lock(local):
+def directory_lock(local):
     fd = os.open(local, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
@@ -62,7 +64,7 @@ def bootstrap(root):
     # Lock across concurrent first launches. Never write private state before
     # verifying the rule. Preserve existing local excludes and line endings.
     local.mkdir(mode=0o700, exist_ok=True)
-    with setup_lock(local):
+    with directory_lock(local):
         if not ignored(root, local):
             ignore = root / ".gitignore"
             if ignore.is_symlink() or (ignore.exists() and not ignore.is_file()):
@@ -90,6 +92,82 @@ def session_name(root, project):
     # Distinguish clones and worktrees even if their folder and feature names match.
     key = hashlib.sha256(os.fsencode(root)).hexdigest()[:12]
     return f"hc-{key}-{project}"
+
+
+def worker_limit(folder, requested=None):
+    path = folder / "max-workers"
+    if path.is_symlink() or (path.exists() and not path.is_file()):
+        sys.exit(f"Unsafe worker limit file: {path}")
+    if requested is not None:
+        # Publish the whole setting at once, including to concurrent readers.
+        with tempfile.NamedTemporaryFile(dir=folder, mode="w", delete=False) as tmp:
+            print(requested, file=tmp)
+        os.replace(tmp.name, path)
+        return requested
+    if not path.exists():
+        return DEFAULT_WORKERS
+    value = path.read_text().strip()
+    try:
+        limit = int(value)
+    except ValueError:
+        limit = -1
+    if limit < 0:
+        sys.exit(f"Invalid worker limit in {path}. Reset with --init -j N.")
+    return limit
+
+
+def cpu_slots(root=Path("/sys/fs/cgroup"), membership=Path("/proc/self/cgroup")):
+    # A session is one scheduling slot. Individual tools can use more threads.
+    count = len(os.sched_getaffinity(0))
+    try:
+        for line in membership.read_text().splitlines():
+            if line.startswith("0::/"):
+                group = root / line[4:]
+                if ".." in group.parts or not group.is_relative_to(root):
+                    group = root
+                while True:
+                    quota = group / "cpu.max"
+                    if quota.is_file():
+                        amount, period = quota.read_text().split()
+                        if amount != "max":
+                            count = min(count, max(1, int(amount) // int(period)))
+                    if group == root:
+                        break
+                    group = group.parent
+    except (OSError, ValueError, ZeroDivisionError) as error:
+        sys.exit(f"Cannot determine CPU quota: {error}")
+    return count
+
+
+def live_workers(session):
+    # Mark the actual pane so renaming a worker never frees its slot. The
+    # window name also covers workers started before pane tagging was added.
+    fmt = "#{session_name}\t#{pane_id}\t#{pane_dead}\t#{@hco_task}\t#{window_name}"
+    tasks, all_panes = [], set()
+    for line in output("tmux", "list-panes", "-a", "-F", fmt).splitlines():
+        fields = line.split("\t", 4)
+        if len(fields) < 4:
+            continue
+        owner, pane, dead, task = fields[:4]
+        title = fields[4] if len(fields) == 5 else ""
+        if dead == "1" or not re.fullmatch(r"hc-[0-9a-f]{12}-[A-Za-z0-9_-]+", owner):
+            continue
+        if not task and title.startswith("work-"):
+            task = title[5:]
+        if task:
+            all_panes.add(pane)
+            if owner == session:
+                tasks.append(task)
+    return tasks, len(all_panes)
+
+
+def worker_usage(folder, session):
+    tasks, total = live_workers(session)
+    limit, slots = worker_limit(folder), cpu_slots()
+    available = max(0, min(limit - len(tasks), slots - total))
+    summary = (f"Workers: {len(tasks)}/{limit} in this feature, "
+               f"{total}/{slots} CPU slots across this tmux server, {available} available")
+    return tasks, available, summary
 
 
 def initialize(local, folder, goal):
@@ -140,6 +218,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("project", type=identifier, nargs="?")
     parser.add_argument("goal", nargs="?", help="quoted feature request for a new project")
+    parser.add_argument("-j", "--max-workers", type=int, metavar="N",
+                        help="save this feature's worker cap (default 3, zero pauses new workers)")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--install", metavar="REPO", type=Path, help="install in a Git checkout, preserving local templates")
     mode.add_argument("--init", action="store_true", help="create files only")
@@ -149,8 +229,13 @@ def main():
         mode.add_argument("--" + role, dest="view", action="store_const", const=role,
                           help=f"jump to {role} in a running project")
     mode.add_argument("--worker", nargs=2, metavar=("TASK", "WORKTREE"), help="launch one fresh Claude worker for an approved task")
-    args = parser.parse_args()
+    args = parser.parse_intermixed_args()
     os.umask(0o077)
+    if args.max_workers is not None:
+        if args.max_workers < 0:
+            parser.error("--max-workers must be a nonnegative integer")
+        if args.worker or args.install or args.list or args.view is not None:
+            parser.error("set --max-workers when opening a feature or with --init")
     if args.install is not None:
         if args.project or args.goal is not None:
             parser.error("use --install REPO alone")
@@ -180,6 +265,9 @@ def main():
         if not ignored(root, folder / "PLAN.md"):
             sys.exit("Refusing to create an unignored plan")
         initialize(local, folder, args.goal)
+        if args.max_workers is not None:
+            with directory_lock(folder):
+                worker_limit(folder, args.max_workers)
         print(folder, flush=True)
         if args.init:
             return
@@ -193,14 +281,16 @@ def main():
     if viewing:
         if not active:
             sys.exit(f"No running session. Start it with {LAUNCHER} {args.project}")
+        if args.list:
+            print(worker_usage(folder, session)[2])
         return view_project(target, args.view)
     common = (f"Project {args.project}. Read {local}/PROTOCOL.md before acting. "
               f"Use {folder}/PLAN.md as the single source of truth and {folder}/STATUS.md for progress. ")
     hcom = shutil.which("hcom")
 
     def window(name, cwd, *argv):
-        sp.run(["tmux", "new-window", "-d", "-t", session + ":", "-n", name,
-                "-c", cwd, hcom, *argv], check=True)
+        return output("tmux", "new-window", "-d", "-P", "-F", "#{pane_id}",
+                      "-t", session + ":", "-n", name, "-c", cwd, hcom, *argv)
 
     if args.worker:
         if not active:
@@ -217,15 +307,23 @@ def main():
         if git_at(tree, "status", "--porcelain"):
             sys.exit("Worker needs a clean worktree")
         name = "work-" + task
-        windows = output("tmux", "list-windows", "-t", target, "-F", "#{window_name}").splitlines()
-        paths = output("tmux", "list-panes", "-s", "-t", target, "-F", "#{pane_current_path}").splitlines()
-        if name in windows or str(tree) in paths:
-            sys.exit("Task window or workspace already active")
         revision = git_at(root, "hash-object", folder / "PLAN.md")
         prompt = common + (f"You are the fresh Claude worker for task {task} only. Plan blob {revision}. "
                            "Confirm the lead's assignment, authorization and prerequisites in STATUS.md before edits. "
                            "Stop and notify the lead if anything is missing. Never delegate.")
-        window(name, tree, "claude", "--run-here", "--tag", "work", "--hcom-prompt", prompt)
+        # Serialize the check and launch across features as well as concurrent
+        # requests for the last slot in a single feature.
+        lock = Path.home() / ".local/state/hcom-conductor"
+        lock.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with directory_lock(lock), directory_lock(folder):
+            tasks, available, summary = worker_usage(folder, session)
+            if not available:
+                sys.exit(f"{summary}. No worker started. Leave {task} pending and retry when a slot opens.")
+            paths = output("tmux", "list-panes", "-s", "-t", target, "-F", "#{pane_current_path}").splitlines()
+            if task in tasks or str(tree) in paths:
+                sys.exit("Task window or workspace already active")
+            pane = window(name, tree, "claude", "--run-here", "--tag", "work", "--hcom-prompt", prompt)
+            sp.run(["tmux", "set-option", "-p", "-t", pane, "@hco_task", task], check=True)
         return
 
     if not active:
@@ -233,8 +331,12 @@ def main():
             sys.exit("Start from an interactive terminal or use --init")
         reviewer = common + ("You are the independent Codex reviewer. Read the request, then await the lead's "
                              "planning and final-review messages. Reply via HCOM. Do not edit files or delegate.")
+        command = f"{shlex.quote(str(LAUNCHER))} {args.project}"
         lead = common + (f"You are the Claude Code lead. Coordinate with the review-tagged Codex here. "
-                         f"For approved tasks run {shlex.quote(str(LAUNCHER))} {args.project} --worker TASK WORKTREE. "
+                         f"Check {command} --list for available slots. The initial feature limit is {worker_limit(folder)}. "
+                         f"Launch approved workers only with {command} --worker TASK WORKTREE. "
+                         "Never change or bypass the user's limit. Record pending tasks in STATUS.md when full. "
+                         "Idle workers still count. After a worker exits, recheck slots and dispatch ready tasks. "
                          "Begin with planning or recover existing progress. Trigger both independent final reviews.")
         sp.run(["tmux", "new-session", "-d", "-s", session, "-n", "dashboard", "-c", root,
                 "-e", f"HCOM_DIR={bus}", "-e", "HCOM_AUTO_TRUST_WORKSPACE=0",
