@@ -664,3 +664,139 @@ time.sleep(45)
         self.cmd(*one_cpu, "--worker", "B", other_tree, cwd=other)
         self.wait_for_worker(other_tree)
         self.assertIn("1/8 in this feature, 1/1 CPU slots", self.cmd(*one_cpu, "-l", cwd=other))
+
+    def blocked_plan(self, limit=3):
+        tree, = self.prepare_workers(1)
+        reviews = self.review_fixture()
+        if limit:
+            (self.local / ".review-limit").write_text(str(limit))
+        self.cmd(APP, "demo", "--init", "-p", "3", "-f", "2")
+        for event in (1, 3, 5):
+            rev = self.check_stage("plan")
+            self.archive_round("plan", rev, event, lead="CHANGES", codex="CHANGES",
+                               resolution="Check the load")
+            (reviews.parent / "PLAN.md").write_text(f"Revised after event {event}")
+        return tree, reviews, self.check_stage("plan")
+
+    def test_accept_plan_dispatch_and_final(self):
+        tree, reviews, rev = self.blocked_plan(4)  # existing team raised its local ceiling
+        self.attach(self.repo)
+        for args in self.team_calls(3):
+            if "lead" in args or "review" in args:
+                self.assertIn("live planning ceiling", args[-1])
+                self.assertIn("USER_ACCEPTED", args[-1])
+                self.assertNotIn("At most 4 rounds per stage", args[-1])
+        log = reviews / "rounds.jsonl"
+        original = log.read_bytes()
+        self.cmd(APP, "demo", "--worker", "A", tree, fail=True)
+        self.cmd(APP, "demo", "--accept-plan", stdin=f"{rev[:12]} R3-03 check load\n")
+        self.assertEqual(original, log.read_bytes())
+        self.assertIn("USER_ACCEPTED", self.cmd(APP, "demo", "-l"))
+        self.assertIn("R3-03", self.cmd(APP, "demo", "--check-reviews", "plan"))
+        self.cmd(APP, "demo", "--worker", "A", tree)
+        self.wait_for_worker(tree)
+        worker = next(a for a in self.team_calls(4) if "work" in a)
+        self.assertIn("USER_ACCEPTED", worker[-1])
+        self.assertIn(rev, worker[-1])
+        self.cmd("git", "-c", "user.name=Test", "-c", "user.email=test@example.org",
+                 "commit", "--allow-empty", "-qm", "integrate")
+        final = self.check_stage("final")
+        self.archive_round("final", final, 7)
+        self.check_stage("final")
+        self.archive_round("final", final, 9, codex="CHANGES")
+        self.check_stage("final")
+        self.archive_round("final", final, 11)
+        self.check_stage("final", passed=True)
+        self.assertIn("R3-03 check load", (reviews / "README.md").read_text())
+        (reviews.parent / "PLAN.md").write_text("New scope")
+        self.check_stage("plan")
+        self.assertIn("Plan BLOCKED", self.cmd(APP, "demo", "--check-reviews", "final", fail=True))
+
+    def test_accept_plan_stale_base_and_history(self):
+        tree, reviews, rev = self.blocked_plan()
+        self.cmd(APP, "demo", "--accept-plan", stdin=f"{rev[:12]} open issue\n")
+        self.check_stage("plan", passed=True)
+        branch = self.cmd("git", "branch", "--show-current").strip()
+        self.cmd("git", "checkout", "--orphan", "different")
+        self.cmd("git", "-c", "user.name=Test", "-c", "user.email=test@example.org",
+                 "commit", "--allow-empty", "-qm", "unrelated")
+        self.check_stage("plan")
+        self.attach(self.repo)
+        self.cmd(APP, "demo", "--worker", "A", tree, fail=True)
+        self.cmd("git", "checkout", branch)
+        self.check_stage("plan", passed=True)
+        log = reviews / "rounds.jsonl"
+        log.write_bytes(log.read_bytes().splitlines(keepends=True)[0])
+        self.cmd(APP, "demo", "--check-reviews", "plan", fail=True)
+        self.cmd(APP, "demo", "--worker", "A", tree, fail=True)
+
+    def test_extend_plan_live(self):
+        _, reviews, rev = self.blocked_plan()
+        self.attach(self.repo)
+        self.archive_round("plan", rev, 7, fail=True)
+        self.cmd(APP, "demo", "--extend-review", "plan", "1", stdin=f"{rev[:12]} verify load\n")
+        self.assertEqual((self.local / ".review-limit").read_text(), "3")
+        self.assertIn("ceiling 4", self.cmd(APP, "demo", "-l"))
+        self.assertEqual(json.loads((reviews / "required.json").read_text()), {"plan": 3, "final": 2})
+        self.cmd(APP, "demo", "--init", "-p", "4", fail=True)
+        self.cmd(APP, "other", "--init", "-p", "4", fail=True)
+        self.check_stage("plan")
+        self.archive_round("plan", rev, 7, codex="CHANGES")
+        self.archive_round("plan", rev, 9, fail=True)
+        self.cmd(APP, "demo", "--extend-review", "plan", "2", stdin=f"{rev[:12]} follow-up\n")
+        (reviews.parent / "PLAN.md").write_text("Revised scope")
+        new = self.check_stage("plan")
+        self.archive_round("plan", new, 9)
+        self.assertIn("Plan APPROVED", self.cmd(APP, "demo", "--check-reviews", "plan"))
+        self.cmd(APP, "demo", "--accept-plan", stdin=f"{new[:12]} unnecessary\n", fail=True)
+        self.assertIn("final: 0/2", self.cmd(APP, "demo", "--check-reviews", "final", fail=True))
+
+    def test_decision_guards(self):
+        _, reviews, rev = self.blocked_plan(None)
+        path = reviews / "decisions.jsonl"
+        self.archive_round("plan", rev, 7, fail=True)
+        for args in (("--extend-review", "plan", "0"), ("--extend-review", "plan", "-1"),
+                     ("--extend-review", "final", "1"), ("--accept-plan", "-j", "2"),
+                     ("--accept-plan", "--init"), ("--accept-plan", "unrelated")):
+            self.cmd(APP, "demo", *args, stdin=f"{rev[:12]} unresolved\n", fail=True)
+        for note in ("", "\n", "yes\n", f"{rev[:12]}\n", "badrevision issue\n"):
+            self.cmd(APP, "demo", "--accept-plan", stdin=note, fail=True)
+        self.assertFalse(path.exists())
+        self.cmd(APP, "other", "--init")
+        self.cmd(APP, "other", "--accept-plan", stdin=f"{rev[:12]} no reviews\n", fail=True)
+        path.symlink_to(self.ignore)
+        self.cmd(APP, "demo", "--accept-plan", stdin=f"{rev[:12]} issue\n", fail=True)
+        self.assertEqual(self.ignore.read_text(), "/.hcom-local/\n")
+        path.unlink()
+        path.write_text('{"after":3,"action":"USER_ACCEPTED"}\n')
+        self.cmd(APP, "demo", "--check-reviews", "plan", fail=True)
+
+    def test_new_decision_resets_final(self):
+        _, reviews, rev = self.blocked_plan()
+        self.cmd(APP, "demo", "--accept-plan", stdin=f"{rev[:12]} issue A\n")
+        final = self.check_stage("final")
+        self.archive_round("final", final, 7)
+        (reviews.parent / "PLAN.md").write_text("Changed revision")
+        new = self.check_stage("plan")
+        self.archive_round("final", final, 9, fail=True)
+        self.cmd(APP, "demo", "--accept-plan", stdin=f"{new[:12]} issue B\n")
+        self.assertIn("final: 0/2", self.cmd(APP, "demo", "--check-reviews", "final", fail=True))
+        self.archive_round("final", self.check_stage("final"), 9)
+        self.assertIn("superseded", (reviews / "README.md").read_text())
+        self.check_stage("final")
+
+    def test_decision_rechecks_during_confirmation(self):
+        _, reviews, rev = self.blocked_plan()
+        with sp.Popen([APP, "demo", "--accept-plan"], env=self.env, cwd=self.repo, text=True,
+                      stdin=sp.PIPE, stdout=sp.PIPE, stderr=sp.PIPE) as process:
+            try:
+                self.assertTrue(select.select([process.stdout], [], [], 5)[0])
+                self.assertIn(rev, process.stdout.readline())
+                (reviews.parent / "PLAN.md").write_text("Changed while reading the prompt")
+                _, error = process.communicate(f"{rev[:12]} issue\n", timeout=5)
+                self.assertNotEqual(process.returncode, 0)
+                self.assertIn("state changed", error)
+                self.assertFalse((reviews / "decisions.jsonl").exists())
+            finally:
+                if process.poll() is None:
+                    process.kill()

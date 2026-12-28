@@ -9,7 +9,7 @@ Capture the original request, constraints, exclusions and observable acceptance 
 ## Design and decisions
 
 Identify the base commit, current behavior, affected callers, interfaces, data contracts,
-risks, alternatives and validation. Record approvals in STATUS.md so they do not alter this revision.
+risks, alternatives and validation. Record approvals and review decisions in STATUS.md so they do not alter this revision.
 
 ## Execution order
 
@@ -23,3 +23,4 @@ Describe the integration order and when a dependent worker can start.
 ## Final review
 
 Define the end-to-end checks, failure cases and evidence that both reviewers should inspect.
+Include a check for each outstanding planning finding recorded in STATUS.md.

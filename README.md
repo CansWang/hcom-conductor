@@ -4,12 +4,12 @@
 
 Run `hco demo` to open a team that waits for your first task. You can talk to any agent directly. [HCOM](https://github.com/aannoo/hcom) carries messages between agents, and **tmux** keeps their terminal windows running when you disconnect.
 
-[Install](#one-line-install) · [Try it](#try-it-in-a-repository) · [Common commands](#common-commands) · [Saved features](#list-and-remove-saved-features) · [Browse reviews](#read-the-review-history)
+[Install](#one-line-install) · [Try it](#try-it-in-a-repository) · [Common commands](#common-commands) · [Saved features](#list-and-remove-saved-features) · [Recover a stalled review](#resolve-a-blocked-plan) · [Browse reviews](#read-the-review-history)
 
 ```mermaid
 sequenceDiagram
     accTitle: From a feature request to a reviewed change
-    accDescr: The Claude Code lead asks Codex to critique the plan, assigns approved tasks to Claude workers, integrates their changes, and reviews the result independently with Codex before reporting back to you.
+    accDescr: The Claude Code lead asks Codex to critique the plan, escalates blocked plans to the user, assigns authorized tasks to Claude workers, integrates their changes, and reviews the result independently with Codex before reporting back to you.
     actor U as You
     participant L as Claude Code lead
     participant C as Codex reviewer
@@ -17,7 +17,12 @@ sequenceDiagram
     U->>L: Give a task
     L->>C: Share the plan
     C-->>L: Critique or approve
-    L->>W: Assign approved tasks
+    opt Plan still blocked at the planning limit
+        L-->>U: Report open findings and their consequences
+        U->>L: Accept this revision, extend review, or pause
+    end
+    Note over L,W: Continue only when authorized
+    L->>W: Assign tasks and outstanding findings
     W-->>L: Return changes and test results
     L->>C: Share the integrated result
     C-->>L: Findings or approval
@@ -57,6 +62,8 @@ First launch creates a Git-ignored folder at `.hcom-local/demo/` for the plan, p
 | `hco demo --codex` | Talk to the Codex reviewer |
 | `hco demo --dashboard` | Watch HCOM activity |
 | `hco demo -v work-A` | Visit the worker handling task A |
+| `hco demo --accept-plan` | Accept a blocked revision and record outstanding findings |
+| `hco demo --extend-review plan 1` | Allow one extra planning round for this feature |
 | `hco demo --reviews` | Refresh the review index and print its path |
 | `hco -r` | Pick a stopped feature by number, then press Enter twice to confirm permanent deletion |
 | `hco demo --remove` | Skip the picker and press Enter twice to permanently delete `demo` |
@@ -120,7 +127,7 @@ At the number prompt, press Enter with no selection to cancel. After you select 
 
 **TL;DR** The team shares one `PLAN.md`. The lead can run independent tasks in parallel. Tasks with dependencies wait until their prerequisites are ready.
 
-The lead drafts the plan and asks Codex for a critique. After agreement and any required user approvals, the lead can assign each task to a fresh Claude worker in a **Git worktree**, a separate checkout of the same repository. The lead integrates and tests the changes, then both original sessions review the same result. After reporting the outcome and a check you can run, the lead waits for your next request.
+The lead drafts the plan and asks Codex for a critique. After the plan passes review or you [accept outstanding findings](#resolve-a-blocked-plan), and after any separate approvals, the lead can assign each task to a fresh Claude worker in a **Git worktree**, a separate checkout of the same repository. The lead integrates and tests the changes, then both original sessions review the same result. After reporting the outcome and a check you can run, the lead waits for your next request.
 
 [Limit workers](#limit-parallel-workers) · [Set review rounds](#set-review-rounds) · [Read review history](#read-the-review-history) · [Unattended permissions](#optional-unattended-permissions)
 
@@ -172,9 +179,11 @@ If either limit is full, `--worker` exits with an explanation. The lead tracks p
 hco demo -p 2 -f 3 -j 2
 ```
 
-Use `-p` (`--plan-reviews`) and `-f` (`--final-reviews`) independently. Each defaults to one and accepts positive integers. Either flag turns on recorded checks for both stages. Settings persist per feature under `.hcom-local/demo/reviews/required.json`. Omitted settings keep their saved values. Exit the team before changing them. Use `--init` to save settings without starting agents. A checkout may set a maximum per stage in `.hcom-local/.review-limit`.
+Use `-p` (`--plan-reviews`) and `-f` (`--final-reviews`) independently. Each defaults to one and accepts positive integers. Either flag turns on recorded checks for both stages. Settings persist per feature under `.hcom-local/demo/reviews/required.json`. Omitted settings keep their saved values. Exit the team before changing them. Use `--init` to save settings without starting agents. A checkout can set a limit per stage in `.hcom-local/.review-limit`. A user can grant extra planning rounds to one feature without changing this file.
 
-One round includes the lead's assessment and a distinct Codex response to a linked review request. Early approval never skips remaining rounds. Change requests count as rounds, but both reviewers must approve the latest version to pass. If fixes require extra reviews, the repository's limit still applies. At the limit the lead reports blockers. Use a separate feature name for a new task.
+Each round includes the lead's assessment and a distinct Codex response to a linked review request. Both `CHANGES` and `APPROVED` count as completed rounds. Early approval still requires the remaining rounds.
+
+The **minimum** is the number of rounds you require. The **ceiling** is where the team stops to ask you for a decision if the plan still needs work. Planning defaults to a ceiling of three rounds. A lower repository limit brings escalation forward. A higher required planning count raises the ceiling to that minimum. For example, with `-p 2` and the default ceiling, the team can proceed after two rounds if both reviewers approve the current plan. If they request changes, the team has one more round before escalation.
 
 ```sh
 hco demo -l                       # recorded progress in a running team
@@ -185,6 +194,50 @@ hco demo --check-reviews final    # includes the plan check
 The lead runs the checks before and after each review. A check prints the current revision and exits with a nonzero status while blocked. The planning revision identifies PLAN.md. The final revision also covers the Git index, tracked changes and non-ignored untracked files. Ignored artifacts and changes inside submodules need separate evidence. A new planning round resets final progress.
 
 The launcher checks saved verdicts before starting a worker when you set either review count or when a record exists. The lead must check the final result before reporting completion.
+
+## Resolve a blocked plan
+
+**TL;DR** When the planning rounds run out, you can accept the risk for the current revision, extend review for this feature, or leave work paused. The final review requirements stay in force.
+
+Run `hco demo --check-reviews plan` to see the current revision, number of completed rounds and planning ceiling. Read the lead's list of open issues and the [review history](#read-the-review-history). If round three requested changes and the lead has already drafted revision four, check **revision four** before deciding.
+
+| Choice | Command from the repository | Effect |
+| --- | --- | --- |
+| Proceed | `hco demo --accept-plan` | Records `USER_ACCEPTED` for the displayed plan and Git base. Workers may start once other approvals and prerequisites are satisfied. |
+| Extend | `hco demo --extend-review plan 1` | Adds one available planning round at the ceiling. Replace 1 with any positive count. The plan stays `BLOCKED` until accepted or approved. |
+| Pause | Leave the decision pending | Preserves the plan, findings and review history. |
+
+For either command, check that the displayed Git commit is the intended base. Type the displayed 12-character plan prefix, a space and a description of the open findings. For example, if the prefix were `abc123def456`, you could enter `abc123def456 Check timeout handling and retry counts`. A blank line cancels. HCO rechecks the plan, commit and review history before saving.
+
+An extension allows more reviews across revisions of this feature. You can still accept the plan during an extension. The minimum counts, final review limit and other features stay unchanged.
+
+### Resume the team
+
+**TL;DR** Check the saved decision, then tell the lead to resume. Saving a decision alone does not start workers or message the agents.
+
+```sh
+hco demo --check-reviews plan
+hco demo --reviews              # refresh the index, including user decisions
+hco demo --claude               # switch to the lead of a running team
+```
+
+| Plan status | Next action |
+| --- | --- |
+| `APPROVED` | Both reviewers approved the current plan. The lead can assign eligible tasks after any separate approvals. |
+| `USER_ACCEPTED` | The lead can assign eligible tasks after any separate approvals. Assign each open finding to a worker and revisit it during final review. |
+| `BLOCKED` | The check exits with a nonzero status. If rounds remain after an extension, have the lead request the next review. Otherwise keep work paused until you decide. |
+
+A changed plan, a newer planning review, or a checkout that no longer descends from the accepted commit invalidates acceptance. Normal integration commits can advance the branch. A new decision resets final progress and preserves earlier reviews. Both reviewers must approve the current integrated result before completion.
+
+### Upgrade an existing team
+
+**TL;DR** Keep the same feature name and its saved files. Reopening a running team reattaches to its existing sessions.
+
+1. Run `hco --help` and check for `--accept-plan` and `--extend-review`. For a default installation, update with `git -C ~/.hco pull --ff-only`.
+2. Compare `.hcom-local/PROTOCOL.md` with the [current protocol](templates/PROTOCOL.md). HCO preserves customized copies. Merge the recovery instructions while keeping repository-specific approval rules.
+3. Ask the lead and reviewer to recheck the plan. If old session instructions still impose a fixed limit, save progress in `STATUS.md` and let active workers finish. Exit the old team, including the dashboard. Run `hco demo` to open a fresh team for the same feature and explicitly ask the lead to resume from the saved plan and status. Avoid `--remove`, which deletes the feature history.
+
+These commands rely on the same trusted local account as review recording. HCO instructs agents to leave decisions to you. It cannot authenticate who types a confirmation or protect files from other processes with your permissions.
 
 ## Read the review history
 
@@ -199,6 +252,7 @@ reviews/
   final/
     round-01.md
   rounds.jsonl              saved exchanges used to rebuild the pages
+  decisions.jsonl           separate user decisions, when present
   required.json             present when you set review counts
 ```
 
