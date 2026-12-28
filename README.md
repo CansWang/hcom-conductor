@@ -4,7 +4,7 @@
 
 Run `hco demo` to open a team that waits for your first task. You can talk to any agent directly. [HCOM](https://github.com/aannoo/hcom) carries messages between agents, and **tmux** keeps their terminal windows running when you disconnect.
 
-[Install](#one-line-install) · [Try it](#try-it-in-a-repository) · [Switch windows](#monitor-and-reconnect) · [Browse reviews](#read-the-review-history)
+[Install](#one-line-install) · [Try it](#try-it-in-a-repository) · [Switch windows](#monitor-and-reconnect) · [Saved features](#list-and-remove-saved-features) · [Browse reviews](#read-the-review-history)
 
 ```mermaid
 sequenceDiagram
@@ -90,6 +90,22 @@ hco test-guide "Find the test commands for this repository. Ask Codex to verify 
 ```
 
 Reopen that feature with `hco test-guide`. Give follow-up instructions directly to the lead.
+
+## List and remove saved features
+
+**TL;DR** Run `hco -l` from your checkout to see saved features. Use `hco -r` to choose one for permanent removal.
+
+```bash
+hco -l               # List saved features, including stopped teams
+hco -r               # Pick one by number or press Enter to cancel
+hco demo --remove    # Skip the picker and confirm a specific feature
+```
+
+`hco -l` (also `hco --projects`) shows the feature name, the last edit time of its plan or status file, and whether its team is running on the current tmux server. A stopped team may have unfinished work. Use `hco demo -l` for the windows of a running team.
+
+Before removing a feature, exit its agents and dashboard. Detaching keeps them running. If you use more than one tmux server, check the others too. HCO refuses removal if it detects a running team or cannot check the server.
+
+Both removal commands show the exact path and ask you to type the feature name. **This permanently deletes everything in that feature folder**, including the plan, reports, review history and HCOM messages. Save anything you need first. Other features, shared templates, Git branches and separate worktrees stay in place.
 
 ## Plan, delegate and review
 

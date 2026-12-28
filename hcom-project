@@ -2,6 +2,7 @@
 """Open a feature in tmux. First launch sets up .hcom-local in the current Git checkout."""
 import argparse
 from contextlib import contextmanager
+from datetime import datetime
 import fcntl
 import hashlib
 import json
@@ -94,6 +95,116 @@ def session_name(root, project):
     # Distinguish clones and worktrees even if their folder and feature names match.
     key = hashlib.sha256(os.fsencode(root)).hexdigest()[:12]
     return f"hc-{key}-{project}"
+
+
+def saved_feature(folder):
+    try:
+        identifier(folder.name)
+    except argparse.ArgumentTypeError:
+        return False
+    return (not folder.is_symlink() and folder.is_dir()
+            and all(not path.is_symlink() and path.is_file()
+                    for path in (folder / "PLAN.md", folder / "STATUS.md"))
+            and all(not path.is_symlink() and path.is_dir()
+                    for path in (folder / "bus", folder / "reviews", folder / "reports")))
+
+
+def team_snapshot():
+    # Check the bus too, in case the user renamed a session. Distinguish a
+    # stopped server from an inaccessible one before offering deletion.
+    try:
+        result = sp.run(["tmux", "list-sessions", "-F", "#{session_name}|#{HCOM_DIR}"],
+                        env={**os.environ, "LC_ALL": "C"}, capture_output=True, text=True, timeout=5)
+    except (OSError, sp.TimeoutExpired):
+        return None
+    if result.returncode:
+        error = result.stderr.strip()
+        if not (error.startswith("no server running on ") or
+                (error.startswith("error connecting to ") and error.endswith("(No such file or directory)"))):
+            return None
+        return set()
+    # tmux rewrites control characters such as tabs in formatted output.
+    lines = result.stdout.splitlines()
+    if not lines or any("|" not in line for line in lines):
+        return None
+    return {entry for line in lines for entry in line.split("|", 1) if entry}
+
+
+def feature_state(folder, snapshot):
+    if snapshot is None:
+        return "unknown"
+    if session_name(folder.parent.parent, folder.name) in snapshot or str(folder / "bus") in snapshot:
+        return "running"
+    return "stopped"
+
+
+def prompt_choice(prompt):
+    try:
+        return input(prompt)
+    except (EOFError, KeyboardInterrupt):
+        sys.exit("Cancelled. Nothing removed.")
+
+
+def remove_feature(folder, snapshot):
+    root = folder.parent.parent
+    if not saved_feature(folder):
+        sys.exit(f"No complete HCO feature found at {folder}")
+    original = folder.stat()
+
+    def check(sessions):
+        if (folder.parent.is_symlink() or not saved_feature(folder)
+                or not os.path.samestat(original, folder.stat())):
+            sys.exit("Feature folder changed. Nothing removed.")
+        if feature_state(folder, sessions) == "running":
+            sys.exit("Team is running. Exit its agents and dashboard first. Detaching leaves it running.")
+        if sessions is None:
+            sys.exit("Cannot verify tmux sessions. Nothing removed.")
+        if not ignored(root, folder) or output("git", "-C", root, "ls-files", "--", folder):
+            sys.exit("Refusing to delete tracked or non-ignored data.")
+        if folder in (Path.cwd(), *Path.cwd().parents):
+            sys.exit("Run removal from outside the feature folder.")
+
+    check(snapshot)
+    print(f"Permanently delete {folder} and everything inside it, including plans, reviews, reports and messages?")
+    if prompt_choice(f"Type {folder.name} to confirm, or press Enter to cancel: ") != folder.name:
+        sys.exit("Cancelled. Nothing removed.")
+
+    # The team may have started while the prompt was open.
+    with directory_lock(folder.parent), directory_lock(folder):
+        check(team_snapshot())
+        if not shutil.rmtree.avoids_symlink_attacks:
+            sys.exit("Safe directory removal is unavailable on this platform.")
+        for parent, dirs, files in os.walk(folder):
+            if ".git" in dirs or ".git" in files or os.path.ismount(parent):
+                sys.exit(f"Refusing to remove a nested checkout or mount at {parent}")
+        shutil.rmtree(folder)
+    print(f"Removed {folder}")
+
+
+def projects(local, name, remove):
+    if local.is_symlink() or (local.exists() and not local.is_dir()):
+        sys.exit(f"Unsafe project directory: {local}")
+    if name:
+        return remove_feature(local / name, team_snapshot())
+    folders = sorted(p for p in local.iterdir() if saved_feature(p)) if local.exists() else []
+    if not folders:
+        print("No saved HCO features in this checkout.")
+        return
+    snapshot = team_snapshot()
+    print(f"Saved features in {local}")
+    print(f"  #  {'TEAM':<8}  PLAN/STATUS UPDATED  FEATURE")
+    for number, folder in enumerate(folders, 1):
+        updated = max((folder / filename).stat().st_mtime for filename in ("PLAN.md", "STATUS.md"))
+        print(f"{number:3}  {feature_state(folder, snapshot):<8}  "
+              f"{datetime.fromtimestamp(updated):%Y-%m-%d %H:%M}     {folder.name}")
+    if remove:
+        choice = prompt_choice("Feature number to remove (Enter cancels): ").strip()
+        if not choice:
+            return
+        if choice not in {str(i) for i in range(1, len(folders) + 1)}:
+            sys.exit("Invalid selection. Nothing removed.")
+        return remove_feature(folders[int(choice) - 1], snapshot)
+    print("Use hco NAME to open a feature or hco --remove to choose one to delete.")
 
 
 def worker_limit(folder, requested=None):
@@ -510,7 +621,9 @@ def main():
                       help="DANGER: skip Claude permission checks and bypass Codex approvals and sandbox for this team")
     mode.add_argument("--install", metavar="REPO", type=Path, help="install in a Git checkout, preserving local templates")
     mode.add_argument("--init", action="store_true", help="create files only")
-    mode.add_argument("-l", "--list", action="store_true", help="list open windows (* marks the current one)")
+    mode.add_argument("-l", "--list", action="store_true", help="list saved features, or open windows for a named feature")
+    mode.add_argument("--projects", action="store_true", help="list saved features in this checkout")
+    mode.add_argument("-r", "--remove", action="store_true", help="pick or name a stopped feature to delete after confirmation")
     mode.add_argument("-v", "--view", metavar="ROLE", help="jump to claude, codex, dashboard or an exact window name such as work-A")
     for role in ("claude", "codex", "dashboard"):
         mode.add_argument("--" + role, dest="view", action="store_const", const=role,
@@ -541,14 +654,20 @@ def main():
         bootstrap(root)
         print(root / ".hcom-local")
         return
-    if not args.project:
-        parser.error("provide a feature name or --install REPO")
+    manage = args.remove or args.projects or (args.list and not args.project)
+    if manage:
+        if args.goal is not None or setting_reviews or args.max_workers is not None or (args.projects and args.project):
+            parser.error("use --projects alone or --remove with an optional feature name")
+    elif not args.project:
+        parser.error("provide a feature name, --list, --remove or --install REPO")
     # A checkout-local link keeps the original invocation working even when
     # called by absolute path. A shared executable uses the current checkout.
     parent = LAUNCHER.parent.resolve()
     linked = LAUNCHER.is_symlink() and (parent / ".git").exists()
     root = repository(parent if linked else Path.cwd())
     local = root / ".hcom-local"
+    if manage:
+        return projects(local, args.project, args.remove)
     folder = local / args.project
     session = session_name(root, args.project)
     target = "=" + session
@@ -598,7 +717,8 @@ def main():
         bootstrap(root)
         if not ignored(root, folder / "PLAN.md"):
             sys.exit("Refusing to create an unignored plan")
-        initialize(local, folder, args.goal)
+        with directory_lock(local):
+            initialize(local, folder, args.goal)
         with directory_lock(folder):
             counts, configured = review_counts(folder, args.plan_reviews, args.final_reviews)
             if not args.worker and not (folder / "reviews/README.md").exists():
@@ -707,10 +827,14 @@ def main():
                          "Report completion or blockers and give the user a concrete check to run. "
                          "Stop work and wait for the user. Do not start a follow-up task on your own.")
         initial = ["--hcom-prompt", f"User task for this feature:\n{args.goal}"] if args.goal else []
-        sp.run(["tmux", "new-session", "-d", "-s", session, "-n", "dashboard", "-c", root,
-                "-e", f"HCOM_DIR={bus}", "-e", "HCOM_AUTO_TRUST_WORKSPACE=0",
-                "-e", "HCO_PERMISSION_MODE=" + ("yolo" if yolo else "default"),
-                "-e", f"PATH={os.environ['PATH']}", shlex.quote(hcom)], check=True)
+        # Serialize session creation with the last active-team check during removal.
+        with directory_lock(folder):
+            if not saved_feature(folder):
+                sys.exit("Feature removed during launch.")
+            sp.run(["tmux", "new-session", "-d", "-s", session, "-n", "dashboard", "-c", root,
+                    "-e", f"HCOM_DIR={bus}", "-e", "HCOM_AUTO_TRUST_WORKSPACE=0",
+                    "-e", "HCO_PERMISSION_MODE=" + ("yolo" if yolo else "default"),
+                    "-e", f"PATH={os.environ['PATH']}", shlex.quote(hcom)], check=True)
         if yolo:
             sp.run(["tmux", "set-option", "-t", session, "status-left",
                     "#[bg=red,fg=white,bold] YOLO #[default] "], check=True)

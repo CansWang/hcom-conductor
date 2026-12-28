@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import pty
 import runpy
+import select
 import shlex
 import shutil
 import sqlite3
@@ -163,6 +164,109 @@ time.sleep(45)
                 return [json.loads(line)[2] for line in lines]
             time.sleep(.01)
         self.fail(f"Expected {count} launches, saw {len(lines)}")
+
+    def test_saved_projects(self):
+        self.start_tmux()
+        self.assertIn("No saved", self.cmd(APP, "-l"))
+        self.cmd(APP, "missing", "--remove", stdin="missing\n", fail=True)
+        self.assertFalse(self.local.exists())
+        self.assertFalse(self.ignore.exists())
+        self.cmd(APP, "z-last", "--init")
+        self.cmd(APP, "alpha", "--init")
+        (self.local / "unrelated").mkdir()
+        (self.local / "linked").symlink_to(self.local / "alpha")
+        sub = self.repo / "sub"
+        sub.mkdir()
+        listing = self.cmd(APP, "--projects", cwd=sub)
+        self.assertEqual(listing, self.cmd(APP, "--list"))
+        self.assertEqual(listing.count("stopped"), 2)
+        self.assertLess(listing.index("alpha"), listing.index("z-last"))
+        self.assertNotIn("unrelated", listing)
+        self.assertNotIn("linked", listing)
+        self.assertFalse((self.base / "calls").exists())
+
+    def test_remove_selection(self):
+        self.start_tmux()
+        self.cmd(APP, "keep", "--init")
+        self.cmd(APP, "old", "--init", "-p", "2")
+        old = self.local / "old"
+        keep = self.local / "keep/PLAN.md"
+        original = keep.read_bytes()
+        (old / "reviews/old.md").write_text("History")
+        (old / "reports/link").symlink_to(keep.parent)
+        self.cmd(APP, "--remove", stdin="\n")
+        for choice in ("0\n", "3\n", "abc\n", "2\n", "2\nkeep\n", "2\n\n"):
+            self.cmd(APP, "-r", stdin=choice, fail=True)
+            self.assertTrue(old.exists())
+            self.assertEqual(keep.read_bytes(), original)
+        self.assertIn(str(old), self.cmd(APP, "--remove", stdin="2\nold\n"))
+        self.assertFalse(old.exists())
+        self.assertEqual(keep.read_bytes(), original)
+        self.assertTrue((self.local / "PROTOCOL.md").is_file())
+        self.assertEqual(self.ignore.read_bytes(), b"/.hcom-local/\n")
+        self.cmd(APP, "keep", "--remove", stdin="keep\n")
+        self.assertFalse(keep.parent.exists())
+        self.assertTrue(self.local.exists())
+        self.assertFalse((self.base / "calls").exists())
+
+    def test_remove_running_team(self):
+        self.start_tmux()
+        session, _ = self.attach(self.repo)
+        self.team_calls(3)
+        self.assertIn("running", self.cmd(APP, "-l"))
+        self.cmd(APP, "demo", "--remove", stdin="demo\n", fail=True)
+        self.assertIn("Claude Code", self.cmd(APP, "demo", "-l"))
+        self.cmd("tmux", "rename-session", "-t", session, "renamed")
+        self.assertIn("running", self.cmd(APP, "-l"))
+        self.cmd(APP, "--remove", stdin="1\ndemo\n", fail=True)
+        self.assertTrue((self.local / "demo/PLAN.md").is_file())
+
+    def test_remove_rechecks_after_confirmation(self):
+        self.start_tmux()
+        self.cmd(APP, "demo", "--init")
+        with sp.Popen([APP, "demo", "--remove"], env=self.env, cwd=self.repo, text=True,
+                      stdin=sp.PIPE, stdout=sp.PIPE, stderr=sp.PIPE) as process:
+            try:
+                self.assertTrue(select.select([process.stdout], [], [], 5)[0])
+                self.assertIn("Permanently delete", process.stdout.readline())
+                self.attach(self.repo)
+                self.team_calls(3)
+                _, error = process.communicate("demo\n", timeout=5)
+                self.assertNotEqual(process.returncode, 0)
+                self.assertIn("Team is running", error)
+                self.assertTrue((self.local / "demo/PLAN.md").is_file())
+            finally:
+                if process.poll() is None:
+                    process.kill()
+
+    def test_remove_safeguards(self):
+        self.start_tmux()
+        self.cmd(APP, "demo", "--init")
+        folder = self.local / "demo"
+        (self.local / "linked").symlink_to(folder)
+        (self.local / "unknown").mkdir()
+        for name in ("linked", "unknown", "../demo"):
+            self.cmd(APP, name, "--remove", stdin=name+"\n", fail=True)
+        for extra in (["--init"], ["--list"], ["--yolo"], ["-j", "1"], ["-p", "2"], ["goal"]):
+            self.cmd(APP, "demo", "--remove", *extra, stdin="demo\n", fail=True)
+        self.cmd(APP, "demo", "--remove", cwd=folder, stdin="demo\n", fail=True)
+        (folder / "reports/.git").write_text("nested worktree")
+        self.cmd(APP, "demo", "--remove", stdin="demo\n", fail=True)
+        (folder / "reports/.git").unlink()
+        self.ignore.write_text("")
+        self.cmd(APP, "demo", "--remove", stdin="demo\n", fail=True)
+        self.cmd("git", "add", folder / "PLAN.md")
+        self.ignore.write_text("/.hcom-local/\n")
+        self.cmd(APP, "demo", "--remove", stdin="demo\n", fail=True)
+        self.assertTrue((folder / "PLAN.md").is_file())
+
+    def test_remove_unknown_session_state(self):
+        self.start_tmux()
+        self.cmd(APP, "demo", "--init")
+        (self.base / "bin/tmux").write_text("#!/bin/sh\necho unavailable >&2\nexit 1\n")
+        self.assertIn("unknown", self.cmd(APP, "--projects"))
+        self.cmd(APP, "demo", "--remove", stdin="demo\n", fail=True)
+        self.assertTrue((self.local / "demo/PLAN.md").is_file())
 
     def test_idle_before_assignment(self):
         self.start_tmux()
