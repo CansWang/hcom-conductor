@@ -1061,3 +1061,218 @@ Verify Repeat the test and count one saved order."""
         self.assertIn("Codex missing report", report)
         self.assertNotIn("No rounds remain", report)
         self.assertEqual(log.read_bytes(), original)
+
+    def test_context_options(self):
+        for args in (("--prepare-threshold", "0"), ("--prepare-threshold", "101"),
+                     ("--prepare-threshold", "0.75"), ("--context", "bad"),
+                     ("--context-interval", "0"), ("--context", "observe", "--list"),
+                     ("--context", "auto", "--remove"), ("--context", "observe", "--accept-final")):
+            self.cmd(APP, "demo", *args, fail=True)
+        self.assertFalse(self.local.exists())
+        self.cmd(APP, "demo", "--init", "--context", "assist", "--prepare-threshold", "68")
+        path = self.local / "demo/context"
+        self.assertEqual(json.loads((path / "settings.json").read_text()),
+                         dict(mode="assist", threshold=68, interval=30))
+        self.cmd(APP, "demo", "--init", "--prepare-threshold", "90")
+        self.assertEqual(json.loads((path / "settings.json").read_text())["mode"], "assist")
+        self.cmd(APP, "other", "--init")
+        self.assertFalse((self.local / "other/context").exists())
+        self.cmd(APP, "other", "--init", "--context", "assist")
+        saved = self.local / "other/context/settings.json"
+        self.assertEqual(json.loads(saved.read_text())["threshold"], 65)
+        self.cmd(APP, "other", "--init", "--prepare-threshold", "75")
+        self.cmd(APP, "other", "--init", "--context-interval", "20")
+        self.assertEqual(json.loads(saved.read_text())["threshold"], 75)
+        self.assertEqual(path.stat().st_mode & 0o077, 0)
+        (path / "settings.json").unlink()
+        (path / "settings.json").symlink_to(self.ignore)
+        self.cmd(APP, "demo", "--init", "--context", "assist", fail=True)
+        path.rename(path.with_name("backup"))
+        path.symlink_to(self.base)
+        self.cmd(APP, "demo", "--init", "--context", "observe", fail=True)
+        self.assertFalse((self.base / "settings.json").exists())
+
+    def context_team(self, *options):
+        self.start_tmux()
+        fake = self.base / "bin/hcom"
+        original = fake.read_text()
+        fake.write_text(original.replace("with open(os.environ", """from pathlib import Path
+home = Path(os.environ['HOME'])
+args = sys.argv[1:]
+if args[:1] == ['list']:
+    print((home / ('members' if args[-1] == '--json' else 'usage')).read_text())
+    sys.exit(0)
+if args[:1] == ['send']:
+    with (home / 'sent').open('a') as out:
+        print(json.dumps(args), file=out)
+    sys.exit(0)
+if args[:1] == ['term']:
+    if 'inject' in args:
+        (home / 'UNSAFE').touch()
+    print(json.dumps(dict(ready=True, prompt_empty=True, input_text='')))
+    sys.exit(0)
+if args[:1] == ['events']:
+    print(json.dumps(dict(id=1,ts=1)))
+    sys.exit(0)
+with open(os.environ"""))
+        self.members = self.base / "members"
+        self.members.write_text("[]")
+        self.session, _ = self.attach(self.repo, "--context-interval", "1", *options)
+        self.team_calls(3)
+        self.path = self.local / "demo/context"
+        pane = self.cmd("tmux", "display-message", "-p", "-t", self.session + ":lead", "#{pane_id}").strip()
+        self.transcript = self.base / "lead.jsonl"
+        self.agent = dict(name="lead-bird", tag="lead", tool="claude", session_id="lead",
+                          launch_context=dict(process_id="process", pane_id=pane), process_bound=True,
+                          status="active", unread_count=0, transcript_path=str(self.transcript))
+        self.members.write_text(json.dumps([self.agent]))
+        self.messages = self.base / "sent"
+        self.addCleanup(self.stop_context)
+
+    def stop_context(self):
+        self.cmd(APP, "demo", "--init", "--context", "off")
+        self.wait_context(lambda: self.monitor_free())
+        self.assertFalse((self.base / "UNSAFE").exists())
+
+    def monitor_free(self):
+        import fcntl
+        with (self.path / "monitor.lock").open() as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return True
+            except BlockingIOError:
+                return False
+
+    def wait_context(self, condition):
+        for _ in range(150):
+            if condition():
+                return
+            time.sleep(.05)
+        self.fail(f"Monitor timed out: {self.context_state()}")
+
+    def context_state(self):
+        state = self.path / "state.json"
+        return json.loads(state.read_text()) if state.exists() else {}
+
+    def agent_state(self):
+        return next(iter(self.context_state().get("agents", {}).values()), {})
+
+    def sample_context(self, pct):
+        from datetime import datetime, timezone
+        stamp = datetime.now(timezone.utc)
+        (self.base / "usage").write_text(json.dumps(dict(context_tokens=pct, context_window=100)))
+        with self.transcript.open("a") as file:
+            print(json.dumps(dict(type="assistant", sessionId="lead", timestamp=stamp.isoformat(),
+                                  message=dict(usage=dict(input_tokens=pct)))), file=file)
+        self.wait_context(lambda: self.agent_state().get("last") == stamp.timestamp())
+
+    def test_context_live_threshold(self):
+        self.context_team("--context", "auto", "--prepare-threshold", "90")
+        self.sample_context(78)
+        self.sample_context(79)
+        self.assertFalse(self.messages.exists())
+        self.cmd(APP, "demo", "--prepare-threshold", "70")
+        self.wait_context(lambda: self.context_state()["config"]["threshold"] == 70)
+        self.assertFalse(self.monitor_free())
+        self.sample_context(80)
+        self.assertFalse(self.messages.exists())
+        self.sample_context(81)
+        self.wait_context(self.messages.exists)
+        sent = json.loads(self.messages.read_text())
+        self.assertIn("--no-wake", sent)
+        self.assertIn("@lead-bird", sent)
+        token = self.agent_state()["request"]
+        self.assertEqual(sent[sent.index("--thread") + 1], "context-" + token)
+        self.assertIn(token, sent[-1])
+        report = self.cmd(APP, "demo", "-l")
+        for part in ("assist only", "prepare at 70%", "lead-bird", "81.0%", "Workers: 0/3"):
+            self.assertIn(part, report)
+        self.assertEqual(len(self.team_calls(3)), 3)
+        self.assertEqual(self.attach(self.repo)[0], self.session)
+        self.assertEqual(len(self.team_calls(3)), 3)
+
+    def test_context_defer_background_analysis(self):
+        self.context_team("--context", "assist")
+        self.sample_context(75)
+        self.sample_context(76)
+        self.wait_context(self.messages.exists)
+        self.env.update(HCOM_DIR=str(self.local / "demo/bus"), HCOM_PROCESS_ID="process")
+        request = self.agent_state()["request"]
+        def reply(action, job, fail=False, token=request):
+            data = dict(request=token, jobs={"test": job}, note="Investigating test output", settled=True)
+            self.cmd(APP, "demo", "--context-agent", action, stdin=json.dumps(data), fail=fail)
+        reply("defer", "running")
+        self.sample_context(89)
+        self.assertEqual(len(self.messages.read_text().splitlines()), 1)
+        for phase in ("running", "finished", "analyzed"):
+            reply("ready", phase, fail=True)
+        reply("ready", "recorded", fail=True, token="wrong")
+        self.cmd(APP, "demo", "--context-agent", "ready",
+                 stdin=json.dumps(dict(request=request, jobs={}, note="done", settled=True)), fail=True)
+        reply("ready", "recorded")
+        self.agent["status"] = "listening"
+        self.members.write_text(json.dumps([self.agent]))
+        self.wait_context(lambda: self.agent_state().get("phase") == "idle")
+        self.agent["status"] = "active"
+        self.members.write_text(json.dumps([self.agent]))
+        self.wait_context(lambda: self.agent_state().get("phase") == "hold")
+        reply("ready", "recorded", fail=True)
+        self.assertIn("Investigating test output", self.cmd(APP, "demo", "--context-agent", "show"))
+        self.env["HCOM_PROCESS_ID"] = "other"
+        self.cmd(APP, "demo", "--context-agent", "show", fail=True)
+
+    def test_context_observe_exit(self):
+        self.context_team("--context", "observe")
+        self.sample_context(90)
+        self.sample_context(91)
+        self.assertFalse(self.messages.exists())
+        self.assertIn("observing", self.cmd(APP, "demo", "-l"))
+        self.cmd("tmux", "kill-session", "-t", self.session)
+        self.wait_context(self.monitor_free)
+        self.assertFalse(self.messages.exists())
+
+    def test_context_native_recovery(self):
+        self.context_team("--context", "off")
+        self.assertFalse((self.path / "monitor.lock").exists())
+        self.cmd(APP, "demo", "--context", "assist")
+        self.sample_context(80)
+        self.sample_context(81)
+        self.wait_context(self.messages.exists)
+        self.env.update(HCOM_DIR=str(self.local / "demo/bus"), HCOM_PROCESS_ID="process")
+        old = dict(request=self.agent_state()["request"], note="Test report saved", jobs={}, settled=True)
+        self.cmd(APP, "demo", "--context-agent", "checkpoint", stdin=json.dumps(old))
+        with self.transcript.open("a") as file:
+            print(json.dumps(dict(type="system", subtype="compact_boundary", sessionId="lead",
+                                  timestamp="boundary")), file=file)
+        self.wait_context(lambda: len(self.messages.read_text().splitlines()) == 2)
+        self.assertIn("Native compaction", self.messages.read_text())
+        self.assertEqual(self.agent_state()["phase"], "recover")
+        self.cmd(APP, "demo", "--context-agent", "ready", stdin=json.dumps(old), fail=True)
+        (self.local / "demo/PLAN.md").write_text("new plan")
+        shown = self.cmd(APP, "demo", "--context-agent", "show")
+        self.assertIn('"outdated": true', shown)
+        self.assertIn("Test report saved", shown)
+        self.cmd(APP, "demo", "--context-agent", "recovered",
+                 stdin=json.dumps(dict(note="New plan requires review", jobs={}, settled=True)))
+        self.sample_context(12)
+        self.assertEqual(len(self.messages.read_text().splitlines()), 2)
+        self.cmd(APP, "demo", "--context", "off")
+        self.wait_context(self.monitor_free)
+        self.assertIn("Context: off", self.cmd(APP, "demo", "-l"))
+        self.assertEqual(len(self.team_calls(3)), 3)
+
+    def test_context_team_restart(self):
+        self.context_team("--context", "assist", "--prepare-threshold", "63")
+        self.sample_context(70)
+        old = self.context_state()["team"]
+        self.cmd("tmux", "kill-session", "-t", self.session)
+        self.members.write_text("[]")
+        self.session, _ = self.attach(self.repo)
+        self.wait_context(lambda: self.context_state().get("team", old) != old)
+        self.assertEqual(self.context_state()["agents"], {})
+        self.assertFalse(self.messages.exists())
+        self.assertIn("prepare at 63%", self.cmd(APP, "demo", "-l"))
+        launches = [args for args in self.team_calls(6) if args]
+        self.assertEqual(len(launches), 4)
+        for args in launches:
+            self.assertIn("--context-agent show", " ".join(args))

@@ -6,6 +6,24 @@ Read applicable user and repository instructions, including AGENTS.md and CLAUDE
 
 Wait for the user to assign a task or explicitly resume one. A feature name or saved plan alone authorizes no investigation, messaging, planning or implementation. The reviewer waits for a review request. Permission flags do not replace required user decisions.
 
+## Save and restore context
+
+**TL;DR** When context assistance is enabled, save a short checkpoint at milestones. A preparation request gives you time to finish and record work. Never interrupt a job, type a compaction command, start a task or infer approval from that message.
+
+Use the assigned session’s shell and replace `demo` with your feature. Run `hco demo --context-agent show` to see your request ID, plan revision and last checkpoint. Use only your own note. This channel stores private coordination notes separately from project edits and review evidence. If access is unavailable, report that limitation and keep working within your existing authorization.
+
+1. Use `--context-agent checkpoint` at milestones. Send a JSON object on standard input with a short `note` and a `jobs` object. Cover the goal, current step and revision, decisions and reasons, authority, results, evidence paths, open findings, pending messages and next step. Omit secrets and raw logs. Track every test, simulation, child and detached job through `running`, `finished`, `analyzed` and `recorded`, including failures or cancellation.
+2. On a preparation request, use `defer` with the current request ID and the reason if work remains. Continue at your own pace. The monitor will not remind you. For example, after a test exits, analyze the result and save evidence before marking it recorded.
+3. Submit `ready` with the same ID only once all jobs are recorded, edits and approvals are settled, messages reconciled and review handoffs confirmed. The lead must save both verdicts when applicable. A reviewer must confirm receipt. A worker that has finished should report and exit normally. End the turn after saving. Readiness expires after 60 seconds or detected new activity. Check `show` again before any later acknowledgment.
+4. After native compaction, reload instructions and check the note against PLAN.md, STATUS.md, the current revision, review evidence, permissions, jobs and unread messages. Treat outdated notes as historical. When recovery is pending, use `recovered` with an updated note, recorded jobs and `"settled":true` after reconciliation. Resume only authorized work. Never replay completed jobs or treat a checkpoint as a review.
+
+Illustrative replies at two different milestones, using the request ID from `show` in place of `REQUEST`.
+
+```bash
+echo '{"request":"REQUEST","note":"Waiting for regression output","jobs":{"regression":"running"}}' | hco demo --context-agent defer
+echo '{"request":"REQUEST","note":"Regression failed. Cause and evidence saved in reports/A.md. Lead received findings. Await next assignment.","jobs":{"regression":"recorded"},"settled":true}' | hco demo --context-agent ready
+```
+
 ## Explain every review
 
 **TL;DR** Show what a person is trying to do, where it breaks and how they would know it is fixed. Apply this to every planning and final round, including passes. Use everyday words a child could follow, then supply the precise evidence an engineer can check.

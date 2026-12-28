@@ -1,0 +1,610 @@
+"""Opt-in, feature-local context observation and cooperative checkpoint requests."""
+from contextlib import contextmanager
+from datetime import datetime
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import subprocess as sp
+import sys
+import tempfile
+import time
+
+DEFAULTS = {"mode": "off", "threshold": 65, "interval": 30}
+MODES = ("off", "observe", "assist", "auto")
+ACTIONS = ("show", "checkpoint", "defer", "ready", "recovered")
+# HCOM 0.7.32 does not own an atomic check-and-compact operation for either
+# interactive client. No terminal command injection is a supported fallback.
+LIMITATION = "assist only: no guarded compaction trigger"
+READY_TTL = 60
+TAIL_BYTES = 1024 * 1024
+
+
+def run(*args, timeout=5):
+    return sp.check_output(args, text=True, stderr=sp.DEVNULL, timeout=timeout).strip()
+
+
+def private_dir(folder):
+    path = folder / "context"
+    if any(p.is_symlink() for p in (folder.parent, folder, folder / "bus", folder / "PLAN.md", path)):
+        raise ValueError("Unsafe context path")
+    if not (folder / "bus").is_dir() or not (folder / "PLAN.md").is_file():
+        raise ValueError("Missing feature for context monitoring")
+    root = folder.parent.parent
+    if (sp.run(["git", "-C", root, "check-ignore", "-q", path], timeout=5).returncode
+            or run("git", "-C", root, "ls-files", "--", path)):
+        raise ValueError("Context storage must be private and Git-ignored")
+    return path
+
+
+def check_file(path):
+    if path.is_symlink() or (path.exists() and (
+            not path.is_file() or path.stat().st_nlink != 1 or path.stat().st_mode & 0o077)):
+        raise ValueError(f"Unsafe context file: {path}")
+
+
+def read(path):
+    check_file(path)
+    if not path.exists():
+        return {}
+    value = json.loads(path.read_text())
+    if not isinstance(value, dict):
+        raise ValueError(f"Invalid context data: {path}")
+    return value
+
+
+def write(path, data):
+    check_file(path)
+    with tempfile.NamedTemporaryFile(dir=path.parent, mode="w", delete=False) as tmp:
+        json.dump(data, tmp)
+        tmp.write("\n")
+    os.replace(tmp.name, path)
+
+
+@contextmanager
+def locked(path):
+    """Short state transactions. The monitor's lifetime lock is separate."""
+    if path.is_symlink() or not path.is_dir() or path.stat().st_mode & 0o077:
+        raise ValueError("Context directory must be private")
+    fd = os.open(path, os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
+def settings(path):
+    config = read(path / "settings.json") or DEFAULTS.copy()
+    if (config.get("mode") not in MODES or type(config.get("threshold")) is not int
+            or not 1 <= config["threshold"] <= 100 or type(config.get("interval")) is not int
+            or not 1 <= config["interval"] <= 3600):
+        raise ValueError("Invalid context settings")
+    return config
+
+
+def configure(folder, mode, threshold, interval):
+    path = private_dir(folder)
+    path.mkdir(mode=0o700, exist_ok=True)
+    with locked(path):
+        config = settings(path)
+        for k, v in (("mode", mode), ("threshold", threshold), ("interval", interval)):
+            if v is not None:
+                config[k] = v
+        write(path / "settings.json", config)
+    print(description(config), flush=True)
+
+
+def description(config):
+    mode = config["mode"]
+    if mode == "auto":
+        mode += f" ({LIMITATION})"
+    return f"Context: {mode}, prepare at {config['threshold']}%, sample every {config['interval']}s"
+
+
+def session_key(folder, session):
+    target = "=" + session
+    if run("tmux", "show-environment", "-t", target, "HCOM_DIR") != f"HCOM_DIR={folder / 'bus'}":
+        raise ValueError("Different feature bus")
+    return run("tmux", "list-panes", "-s", "-t", target, "-F",
+               "#{pid}:#{session_id}:#{session_created}").splitlines()[0]
+
+
+def monitor_lock(path):
+    lock = path / "monitor.lock"
+    check_file(lock)
+    fd = os.open(lock, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        os.close(fd)
+        return None
+    return fd
+
+
+def running(path):
+    if not (path / "monitor.lock").exists():
+        return False
+    fd = monitor_lock(path)
+    if fd is None:
+        return True
+    os.close(fd)
+    return False
+
+
+def start(folder, session):
+    path = folder / "context"
+    if not path.exists() and not path.is_symlink():
+        return
+    private_dir(folder)
+    key = session_key(folder, session)
+    # A replacement team may start while the previous monitor is exiting.
+    deadline = time.monotonic() + 7
+    while True:
+        with locked(path):
+            if settings(path)["mode"] == "off":
+                return
+            fd = monitor_lock(path)
+            if fd is not None:
+                break
+            if (path / "monitor.lock").read_text() == key:
+                return
+        if time.monotonic() >= deadline:
+            raise ValueError("Previous context monitor is still exiting. Reopen the feature.")
+        time.sleep(.1)
+    try:
+        os.ftruncate(fd, 0)
+        os.write(fd, key.encode())
+        # Pass the already-held lock to a noninteractive child, never a tmux pane.
+        env = {k: v for k, v in os.environ.items() if not k.startswith("HCOM_")}
+        env["HCOM_DIR"] = str(folder / "bus")
+        sp.Popen([sys.executable, "-I", "-B", str(Path(__file__).resolve()), str(folder),
+                  session, key, str(fd)], cwd=folder.parent.parent, env=env,
+                 pass_fds=(fd,), stdin=sp.DEVNULL, stdout=sp.DEVNULL, stderr=sp.DEVNULL,
+                 start_new_session=True)
+    finally:
+        os.close(fd)
+
+
+def display(folder, session):
+    path = folder / "context"
+    if not path.exists() and not path.is_symlink():
+        return
+    private_dir(folder)
+    with locked(path):
+        config = settings(path)
+        print(description(config))
+        if config["mode"] == "off":
+            return
+        if not running(path):
+            print("  Monitor stopped. Reopen the feature to restart.")
+            return
+        state = read(path / "state.json")
+    if (state.get("team") != session_key(folder, session)
+            or time.time() - state.get("poll", 0) > 2 * config["interval"] + 15):
+        print("  Waiting for monitor data. Reopen the feature to restart a stopped monitor.")
+        return
+    if state.get("error"):
+        print("  Monitor waiting:", state["error"])
+    for agent in state.get("agents", {}).values():
+        pct = agent.get("percent")
+        age = max(0, int(time.time() - agent["sample"])) if agent.get("sample") else None
+        value = "unknown" if pct is None else f"{pct:.1f}% ({age}s ago)"
+        warning = " high" if pct is not None and pct >= 85 else ""
+        print(f"  {agent['role']} {agent['name']}  {value}{warning}  {agent['status']}")
+
+
+def members(session):
+    """Match process-bound local agents to this team's live tmux panes."""
+    panes = {}
+    fmt = "#{pane_id}|#{pane_dead}|#{window_name}|#{@hco_task}"
+    for line in run("tmux", "list-panes", "-s", "-t", "=" + session, "-F", fmt).splitlines():
+        pane, dead, name, task = line.split("|", 3)
+        if dead == "0":
+            panes[pane] = "work-" + task if task else name
+    result = {}
+    for a in json.loads(run("hcom", "list", "--json")):
+        ctx = a.get("launch_context") or {}
+        role = panes.get(ctx.get("pane_id"))
+        name = a.get("name", "")
+        tag = a.get("tag")
+        if (not role or tag not in ("lead", "review", "work")
+                or (role != tag if tag != "work" else not re.fullmatch(r"work-[\w-]+", role))
+                or a.get("tool") != ("codex" if tag == "review" else "claude")
+                or not re.fullmatch(re.escape(tag) + r"-[a-zA-Z0-9_]+", name)
+                or not a.get("process_bound") or not ctx.get("process_id")
+                or not a.get("session_id") or a.get("parent_name") or a.get("headless")):
+            continue
+        identity = [name, a["session_id"], ctx["process_id"], ctx["pane_id"], role, a.get("created_at")]
+        key = hashlib.sha256(json.dumps(identity).encode()).hexdigest()
+        result[key] = dict(a, role=role)
+    return result
+
+
+def fraction(usage):
+    ratio = usage.get("context_usage_ratio")
+    used, window = usage.get("context_tokens"), usage.get("context_window")
+    if ratio is not None and (type(ratio) not in (int, float) or not 0 <= ratio <= 1):
+        return None
+    if used is not None and window is not None:
+        if type(used) is not int or type(window) is not int or window <= 0 or not 0 <= used <= window:
+            return None
+        if ratio is not None and abs(used / window - ratio) > .01:
+            return None
+        return used / window
+    return ratio
+
+
+def latest(agent):
+    """Identify an actual usage record, never infer freshness from a file touch."""
+    filename = Path(agent.get("transcript_path") or "")
+    if not filename.is_absolute() or filename.is_symlink() or not filename.is_file():
+        return None
+    if agent["tool"] == "codex" and not filename.name.endswith(agent["session_id"] + ".jsonl"):
+        return None
+    with filename.open("rb") as f:
+        start = max(0, os.fstat(f.fileno()).st_size - TAIL_BYTES)
+        f.seek(start)
+        if start:
+            f.readline(TAIL_BYTES)
+        lines = f.read(TAIL_BYTES).splitlines()
+    sample = compact = None
+    for line in reversed(lines):
+        try:
+            r = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(r, dict):
+            continue
+        if agent["tool"] == "claude" and (r.get("sessionId") != agent["session_id"] or r.get("isSidechain")):
+            continue
+        payload = r.get("payload") or {}
+        kind = payload.get("type") if isinstance(payload, dict) else None
+        if (r.get("type") == "compacted" or kind == "context_compacted"
+                or (r.get("type") == "system" and r.get("subtype") == "compact_boundary")):
+            compact = r.get("timestamp")
+            break
+        if sample or not r.get("timestamp"):
+            continue
+        if agent["tool"] == "claude":
+            raw = (r.get("message") or {}).get("usage") if r.get("type") == "assistant" else None
+            if not raw:
+                continue
+            tokens = sum(raw.get(k, 0) for k in
+                         ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"))
+            if not tokens and not raw.get("context_usage_ratio"):
+                continue
+        elif kind == "token_count" and payload.get("info"):
+            tokens = payload["info"].get("last_token_usage", {}).get("total_tokens")
+            if tokens is None:
+                continue
+        else:
+            continue
+        when = datetime.fromisoformat(r["timestamp"].replace("Z", "+00:00"))
+        if when.tzinfo is None:
+            return None
+        sample = (when.timestamp(), tokens)
+    return sample, compact
+
+
+def measure(agent):
+    record = latest(agent)
+    if not record or not record[0]:
+        return None, None, record[1] if record else None
+    (stamp, tokens), compact = record
+    usage = json.loads(run("hcom", "list", agent["name"], "usage"))
+    ratio = fraction(usage)
+    if ratio is None or (tokens and usage.get("context_tokens") != tokens):
+        return None, None, compact
+    return stamp, 100 * ratio, compact
+
+
+def mark(state, entry, status, now):
+    if entry.get("status") != status:
+        entry["status"] = status
+        history = state.setdefault("events", [])
+        history.append([int(now), entry["name"], status])
+        del history[:-64]
+
+
+def clear_request(entry):
+    for key in ("request", "phase", "until", "cursor", "plan", "high", "low", "recovery", "delivery"):
+        entry.pop(key, None)
+
+
+def expire(state, entry, reason, now):
+    entry.update(phase="hold", request=secrets.token_hex(12))
+    mark(state, entry, reason, now)
+
+
+def observe(state, entry, config, sample, now, active):
+    """One preparation per pressure episode, even after a lost send receipt."""
+    stamp, percent, compact = sample
+    entry.update(sample=stamp, percent=percent)
+    if config["mode"] == "observe" and entry.get("phase"):
+        clear_request(entry)
+        mark(state, entry, "observing", now)
+    if compact and entry.get("compact") != compact:
+        entry["compact"] = compact
+        if config["mode"] != "observe" and (entry.get("last") or entry.get("request")):
+            clear_request(entry)
+            entry["phase"] = "recover"
+    if entry.get("phase") == "recover":
+        mark(state, entry, "native compaction: verify checkpoint and resume", now)
+        if active and not entry.get("recovery"):
+            entry["recovery"] = secrets.token_hex(12)
+            return entry["recovery"]
+        return
+    fresh = stamp is not None and percent is not None and 0 <= now - stamp <= max(90, 3 * config["interval"])
+    if entry.get("phase") in ("ready", "idle"):
+        if not fresh or now >= entry["until"] or active and entry["phase"] == "idle":
+            expire(state, entry, "readiness expired, checkpoint retained", now)
+        return
+    if not fresh:
+        entry["high"] = entry["low"] = 0
+        mark(state, entry, "unknown or stale sample" if not entry.get("request")
+             else "stale sample; request on hold", now)
+        return
+    if entry.get("last", 0) >= stamp:
+        return
+    entry["last"] = stamp
+    threshold = config["threshold"]
+    entry["low"] = entry.get("low", 0) + 1 if percent < min(60, threshold * .8) else 0
+    if entry["low"] >= 2:
+        clear_request(entry)
+    if entry.get("request"):
+        if entry["phase"] != "hold":
+            mark(state, entry, entry.get("delivery", entry["phase"]), now)
+        return
+    if config["mode"] == "observe":
+        mark(state, entry, "observing", now)
+        return
+    entry["high"] = entry.get("high", 0) + 1 if percent >= threshold else 0
+    if entry["high"] < 2 or not active:
+        mark(state, entry, "watching" if active else "waiting for active turn", now)
+        return
+    entry["phase"] = "pending"
+    entry["request"] = secrets.token_hex(12)
+    mark(state, entry, "pending", now)
+    return entry["request"]
+
+
+def plan_id(folder):
+    return run("git", "-C", folder.parent.parent, "hash-object", folder / "PLAN.md")
+
+
+def guidance(command):
+    return (f"Context assistance: after assignment, use {command} --context-agent show for your own "
+            "request, jobs and recovery note. Only when assist is enabled, save short checkpoints "
+            "at milestones. Account for background tests and subagents through completion, analysis "
+            "and recorded evidence. Defer while busy. Never compact on a preparation message. "
+            "After native compaction restore instructions, compare PLAN.md, STATUS.md, jobs, reviews "
+            "and unread messages with the note. Resume only authorized work. ")
+
+
+def agent_action(folder, session, action):
+    """A scoped local control channel. HCOM external senders have no agent inbox."""
+    process = os.environ.get("HCOM_PROCESS_ID")
+    if not process or os.environ.get("HCOM_DIR") != str(folder / "bus"):
+        raise ValueError("Run inside the assigned HCOM agent")
+    path = private_dir(folder)
+    data = {}
+    if action != "show":
+        raw = sys.stdin.read(8193)
+        if len(raw) > 8192:
+            raise ValueError("Keep the checkpoint under 8192 characters")
+        data = json.loads(raw)
+        if not isinstance(data, dict):
+            raise ValueError("Expected a JSON object on stdin")
+    team = session_key(folder, session)
+    agents = members(session)
+    matches = [k for k, a in agents.items() if a["launch_context"]["process_id"] == process]
+    if len(matches) != 1:
+        raise ValueError("No unique session for this agent")
+    key = matches[0]
+    revision = plan_id(folder)
+    with locked(path):
+        config = settings(path)
+        if config["mode"] not in ("assist", "auto"):
+            raise ValueError("Context assistance disabled")
+        state = read(path / "state.json")
+        entry = state.get("agents", {}).get(key)
+        if state.get("team") != team or not entry:
+            raise ValueError("Wait for this session to be sampled")
+        file = path / (key + ".json")
+        note = read(file)
+        if action == "show":
+            print(json.dumps(dict(request=entry.get("request"), phase=entry.get("phase"),
+                                  checkpoint=note, current_plan=revision,
+                                  outdated=bool(note and note.get("plan") != revision)), indent=2))
+            print('Use --context-agent checkpoint|defer|ready|recovered with JSON on stdin. '
+                  'Include "note" (goal, progress, authority, evidence and next step), '
+                  '"jobs" mapping each owned job to running, finished, analyzed or recorded, '
+                  'and "request" for defer/ready. Ready/recovered also require "settled":true '
+                  'after verifying analysis, reviews, jobs, user input and pending messages.')
+            return
+        if action in ("defer", "ready") and (
+                not entry.get("request") or data.get("request") != entry["request"]
+                or entry.get("plan") != revision or entry.get("phase") not in ("pending", "deferred", "hold")):
+            raise ValueError("Missing, stale or already acknowledged request")
+        if action == "recovered" and entry.get("phase") != "recover":
+            raise ValueError("No recovery pending")
+        jobs = data.get("jobs")
+        if (not isinstance(jobs, dict) or any(not k or v not in ("running", "finished", "analyzed", "recorded")
+                                              for k, v in jobs.items())
+                or not isinstance(data.get("note"), str) or not data["note"].strip()):
+            raise ValueError("Supply a nonempty note and explicit jobs object")
+        for name, previous in note.get("jobs", {}).items():
+            if previous != "recorded" and name not in jobs:
+                raise ValueError("Account for every previously outstanding job")
+        if action in ("ready", "recovered") and (
+                data.get("settled") is not True or any(v != "recorded" for v in jobs.values())):
+            raise ValueError("Wait for every job, analysis and evidence before acknowledging")
+        now = time.time()
+        write(file, dict(plan=revision, time=now, jobs=jobs, note=data["note"]))
+        if action == "defer":
+            entry.pop("delivery", None)
+            entry["phase"] = "deferred"
+            mark(state, entry, "deferred", now)
+        elif action == "ready":
+            entry.pop("delivery", None)
+            entry.update(phase="ready", until=now + READY_TTL)
+            mark(state, entry, "checkpoint saved; waiting for turn end", now)
+        elif action == "recovered":
+            clear_request(entry)
+            mark(state, entry, "recovery acknowledged", now)
+        elif entry.get("phase") in ("ready", "idle"):
+            expire(state, entry, "new checkpoint, readiness expired", now)
+        write(path / "state.json", state)
+        print("Context checkpoint saved. No compaction command issued.")
+
+
+def idle_cursor(agent):
+    """A conservative activity fence for assisted handoffs, never permission to type."""
+    if agent.get("status") != "listening" or agent.get("unread_count") != 0:
+        return None
+    screen = json.loads(run("hcom", "term", agent["name"], "--json"))
+    if (screen.get("ready") is not True or screen.get("prompt_empty") is not True
+            or screen.get("input_text") != ""):
+        return None
+    # Any intervening bus event invalidates the idle observation, even if a
+    # short task started and ended between polls. Never persist screen contents.
+    event = json.loads(run("hcom", "events", "--last", "1", "--full"))
+    return [event["id"], event["ts"]]
+
+
+def notify(folder, agent, request, recovery):
+    command = f"hco {folder.name} --context-agent"
+    text = (f"Context preparation {request}. This is not a work assignment or a command to compact. "
+            f"At the next safe milestone use {command} show for instructions. "
+            f"Use {command} defer while work remains, then ready with this request ID only after "
+            "all background jobs, tests, analysis and review handoffs are recorded. "
+            "Do not interrupt work or type /compact. Only built-in or human compaction is available.")
+    if recovery:
+        text = (f"Native compaction detected. At a safe boundary use {command} show. "
+                "Restore role instructions and verify the plan, status, approvals, reviews, jobs and messages. "
+                f"Use {command} recovered after reconciliation. Never replay completed work or infer approval.")
+    run("hcom", "send", "--from", "hco-context", "@" + agent["name"], "--intent", "request",
+        "--thread", "context-" + request, "--no-wake", "--", text)
+
+
+ERRORS = (OSError, sp.SubprocessError, ValueError, KeyError, TypeError, IndexError, AttributeError, OverflowError)
+
+
+def poll(folder, session, team, config):
+    path = private_dir(folder)
+    agents = members(session)
+    revision = plan_id(folder)
+    previous = read(path / "state.json")
+    measured = {}
+    for key, agent in agents.items():
+        if settings(path) != config:
+            return
+        sample, cursor = (None, None, None), None
+        try:
+            sample = measure(agent)
+            if (config["mode"] != "observe"
+                    and previous.get("agents", {}).get(key, {}).get("phase") in ("ready", "idle")):
+                cursor = idle_cursor(agent)
+        except ERRORS:
+            pass  # Missing telemetry can never trigger a request or readiness.
+        measured[key] = sample, cursor
+
+    if session_key(folder, session) != team:
+        return
+    sends = []
+    with locked(path):
+        if settings(path) != config:
+            return
+        state = read(path / "state.json")
+        if state.get("team") != team:
+            state = {"team": team, "agents": {}}
+        now = time.time()
+        active = {}
+        # A transiently incomplete roster must not cause a duplicate request.
+        # Keep only recent absent identities, never surface them as live agents.
+        absent = state.get("absent", {})
+        for key, old in state["agents"].items():
+            if key not in agents and old.get("phase"):
+                if old["phase"] in ("ready", "idle"):
+                    expire(state, old, "agent disappeared, readiness expired", now)
+                absent[key] = old
+        for key, agent in agents.items():
+            entry = state["agents"].get(key) or absent.pop(key, None) or dict(name=agent["name"], role=agent["role"])
+            active[key] = entry
+            if state.get("config") != config:
+                entry["high"] = entry["low"] = 0
+            if entry.get("request") and entry.get("plan") != revision:
+                clear_request(entry)
+                mark(state, entry, "plan changed, waiting for fresh samples", now)
+            sample, cursor = measured[key]
+            request = observe(state, entry, config, sample, now, agent.get("status") == "active")
+            if request:
+                entry["plan"] = revision
+                sends.append((key, request, entry.get("phase") == "recover"))
+            if entry.get("phase") in ("ready", "idle"):
+                if entry["phase"] == "idle" and (not cursor or cursor != entry["cursor"]):
+                    expire(state, entry, "activity or unknown input, readiness expired", now)
+                elif cursor:
+                    entry.update(phase="idle", cursor=cursor)
+                    mark(state, entry, "checkpoint saved; manual or native compaction only", now)
+        state.update(agents=active, absent=dict(list(absent.items())[-64:]), poll=now, config=config, error=None)
+        # Save intent first. A crash or lost send receipt must not cause a retry.
+        write(path / "state.json", state)
+    for key, request, recovery in sends:
+        dispatched = False
+        try:
+            if (session_key(folder, session) != team or settings(path) != config
+                    or plan_id(folder) != revision or members(session).get(key, {}).get("status") != "active"):
+                raise ValueError("Agent changed before notification")
+            dispatched = True
+            notify(folder, agents[key], request, recovery)
+        except ERRORS:
+            with locked(path):
+                state = read(path / "state.json")
+                entry = state["agents"].get(key)
+                if not entry or entry.get("recovery" if recovery else "request") != request:
+                    continue
+                if not dispatched:
+                    if recovery:
+                        entry.pop("recovery")
+                    else:
+                        clear_request(entry)
+                    mark(state, entry, "agent changed, notification cancelled", time.time())
+                else:
+                    entry["delivery"] = "delivery uncertain, check agent status"
+                    mark(state, entry, entry["delivery"], time.time())
+                write(path / "state.json", state)
+
+
+def monitor(folder, session, team, fd):
+    os.umask(0o077)
+    os.fstat(fd)
+    path = private_dir(folder)
+    original = path.stat()
+    last_config, due = None, 0
+    while path.exists() and not path.is_symlink() and os.path.samestat(original, path.stat()):
+        try:
+            config = settings(path)
+            if config["mode"] == "off" or session_key(folder, session) != team:
+                return
+        except ERRORS:
+            return
+        if config != last_config or time.monotonic() >= due:
+            try:
+                poll(folder, session, team, config)
+            except ERRORS as error:
+                with locked(path):
+                    state = read(path / "state.json")
+                    state.update(error=type(error).__name__, poll=time.time())
+                    write(path / "state.json", state)
+            last_config = config
+            due = time.monotonic() + config["interval"]
+        time.sleep(1)
+
+
+if __name__ == "__main__":
+    monitor(Path(sys.argv[1]), sys.argv[2], sys.argv[3], int(sys.argv[4]))

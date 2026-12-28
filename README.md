@@ -62,6 +62,8 @@ First launch creates a Git-ignored folder at `.hcom-local/demo/` for the plan, p
 | `hco -l` | List saved features, including stopped teams |
 | `hco demo` | Reconnect to `demo` or open a fresh team that waits for your task |
 | `hco demo -l` | Show open windows, worker slots and review progress |
+| `hco demo --context assist --prepare-threshold 70` | [Request checkpoints](#manage-context-pressure) at 70% usage |
+| `hco demo --prepare-threshold 65` | Change this feature’s threshold while agents run |
 | `hco demo --claude` | Talk to the Claude Code lead |
 | `hco demo --codex` | Talk to the Codex reviewer |
 | `hco demo --dashboard` | Watch HCOM activity |
@@ -112,6 +114,44 @@ hco test-guide "Find the test commands for this repository. Ask Codex to verify 
 ```
 
 Reopen that feature with `hco test-guide`. Give follow-up instructions directly to the lead.
+
+## Manage context pressure
+
+**TL;DR** Enable `assist` to ask busy agents to save their place before their conversation fills up. You can tune the threshold live. Leave the clients’ built-in automatic compaction enabled.
+
+A context window is the text an agent can consider at once. Compaction summarizes older conversation to make room. A checkpoint is the agent’s saved account of what happened and what to do next.
+
+```bash
+hco demo --context assist --prepare-threshold 70   # launch or enable for a running team
+hco demo --prepare-threshold 65                    # change only the percentage
+hco demo --context-interval 15                     # sample every 15 seconds
+hco demo -l                                        # see usage, age and pending work
+hco demo --context off                             # stop the monitor, keep the team
+```
+
+Settings persist per feature. Existing features keep their saved percentage, including a previously saved 75%. Use `--init` with any of these settings to preconfigure a stopped team. Updating a running team returns without attaching or switching windows. New agents get startup guidance. Existing agents receive instructions in the first request. Customized local templates stay intact.
+
+| Mode | What happens |
+| --- | --- |
+| `off` (default) | No monitor. Setting a percentage alone preserves this mode. |
+| `observe` | Report usage without messaging agents. |
+| `assist` | Request a checkpoint once per pressure episode. Ask the agent to verify its work after detected compaction. |
+| `auto` | Shows **assist only** for both interactive clients. HCOM 0.7.32 cannot safely start compaction while protecting new user input. |
+
+```text
+two fresh high readings → one request → test running → defer
+                                             ↓
+                         record findings ← analyze result
+                               ↓
+                       save checkpoint → wait for native or manual compaction
+```
+
+1. Each lead, reviewer and worker has an independent counter. The default is 65% (whole numbers 1–100), sampled every 30 seconds (1–3600). Changing the threshold restarts the count and preserves outstanding requests. At 85% the status also shows a warning.
+2. Repeated readings of one record count once. Missing, inconsistent or stale data cannot trigger preparation. The monitor checks the latest 1 MiB of each local session transcript against HCOM usage. A reading expires after three intervals or 90 seconds, whichever is longer.
+3. Only an active agent gets a request. For example, a reviewer at 80% can finish a failing test, explain it and submit the verdict before declaring readiness. Jobs and analysis are reported by the agent. HCO cannot independently discover every detached process. No request wakes an idle agent, sends keystrokes or forces compaction.
+4. A native compaction marker initiates [checkpoint recovery](templates/PROTOCOL.md#save-and-restore-context). Two fresh readings below 60% (or 80% of your threshold if lower) also rearm preparation. At the default 65%, both readings must be below 52%. A usage drop alone never proves compaction. Short-lived events can go unseen between samples.
+
+One background process per enabled feature survives detachment, uses no worker slot and exits when its team stops. Reopen the feature to restart a stopped monitor. Private settings, bounded status history and per-session notes live under `.hcom-local/demo/context/`. Keep secrets out of notes. See the [design and safety limits](docs/context-compaction-plan.md).
 
 ## List and remove saved features
 
