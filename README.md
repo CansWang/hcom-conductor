@@ -1,8 +1,26 @@
 # HCOM Conductor
 
-**TL;DR** Start a Claude Code lead, a Codex reviewer and an HCOM dashboard from a Git checkout. Use one command to reopen a feature, jump to a role or launch a fresh worker.
+**TL;DR** After [installation](#one-line-install), open a terminal anywhere inside the Git repository you want to work on and run this command.
 
-Use `hco` for HCOM Conductor. The existing `hcom-project` command still works. [HCOM](https://github.com/aannoo/hcom) carries messages between interactive agents. The tmux terminal manager keeps their windows alive when you disconnect. Each checkout and feature gets a distinct session, even when different repositories use the same feature name.
+```bash
+hco demo
+```
+
+You’ll land in the Claude Code lead window. Type your request there. Conductor also opens an independent Codex reviewer and an [HCOM](https://github.com/aannoo/hcom) dashboard. HCOM carries messages between agents. The tmux terminal manager keeps them running when you disconnect.
+
+Press **Ctrl+b**, release, then press **w** to choose a window or **d** to detach. Run `hco demo` again to reconnect. Use a different name for each feature.
+
+## Quick example
+
+**TL;DR** To give Claude a task directly from the terminal, include the request the first time you start a feature. Try this in any repository.
+
+```bash
+hco test-guide "Find the test commands for this repository. Ask Codex to verify them, then summarize without running tests or editing code."
+```
+
+From another terminal in the same checkout, run `hco test-guide -l` to see the team or `hco test-guide --codex` to talk to the reviewer. Reopen with `hco test-guide` alone. The quoted request is only for a new feature.
+
+First launch creates `.hcom-local/` at the repository root. If Git does not already ignore that folder, Conductor adds one `/.hcom-local/` line to `.gitignore`. The plan lives at `.hcom-local/test-guide/PLAN.md`. To prepare files without starting agents, use `hco demo --init`.
 
 ## One-line install
 
@@ -20,15 +38,7 @@ On a fresh install, the script clones into `~/.hco` and links `~/.local/bin/hco`
 
 Use `| bash -s -- --shell zsh` to override detection, or `| bash -s -- --no-modify-path` to leave profiles alone. Reopen the terminal or run the printed activation command, then try `hco --help`. A repeat install preserves an existing Conductor link. Update a default checkout with `git -C ~/.hco pull --ff-only`.
 
-## Start a feature
-
-**TL;DR** Run `hco` inside a development checkout. The launcher needs Python 3.9 or later, Git, tmux, HCOM, Claude Code and Codex. Install those separately and sign in to both agents before starting a session.
-
-```bash
-hco demo "Describe the result you want"
-```
-
-First launch finds the checkout root, creates `.hcom-local/` and appends a single `/.hcom-local/` rule to the root `.gitignore` if Git does not already ignore the folder. The rule is visible to Git. Project state stays private to this checkout unless explicitly added. Existing local exclusions, plans and customized templates are preserved. The launcher refuses tracked project state. To prepare a feature without starting any agents, use `hco demo --init`.
+Sign in to Claude Code and Codex before starting a session. Existing `hcom-project` installations also support the examples above using the longer command name.
 
 ## Limit parallel workers
 
