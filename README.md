@@ -106,15 +106,15 @@ Reopen that feature with `hco test-guide`. Give follow-up instructions directly 
 
 ```bash
 hco -l               # List saved features, including stopped teams
-hco -r               # Pick one by number or press Enter to cancel
-hco demo --remove    # Skip the picker and confirm a specific feature
+hco -r               # Pick a number, then press Enter twice to confirm
+hco demo --remove    # Skip the picker, then press Enter twice to confirm
 ```
 
 `hco -l` (also `hco --projects`) shows the feature name, the last edit time of its plan or status file, and whether its team is running on the current tmux server. A stopped team may have unfinished work. Use `hco demo -l` for the windows of a running team.
 
 Before removing a feature, exit its agents and dashboard. Detaching keeps them running. If you use more than one tmux server, check the others too. HCO refuses removal if it detects a running team or cannot check the server.
 
-After you select a feature, HCO shows its exact path. **Press Enter twice** to confirm. The Enter that submits the feature number only selects it. Press **Ctrl+C** at either confirmation prompt to cancel. **This permanently deletes everything in that feature folder**, including the plan, reports, review history and HCOM messages. Save anything you need first. Other features, shared templates, Git branches and separate worktrees stay in place.
+At the number prompt, press Enter with no selection to cancel. After you select a feature, HCO shows its exact path. **Press Enter twice** to confirm. The Enter that submits the feature number only selects it. Press **Ctrl+C** at either confirmation prompt to cancel. **This permanently deletes everything in that feature folder**, including the plan, reports, review history and HCOM messages. Save anything you need first. Other features, shared templates, Git branches and separate worktrees stay in place.
 
 ## Plan, delegate and review
 
