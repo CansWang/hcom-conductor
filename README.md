@@ -1,46 +1,52 @@
 # HCOM Conductor
 
-**TL;DR** After [installation](#one-line-install), open a terminal anywhere inside the Git repository you want to work on and run this command.
+**TL;DR** HCOM Conductor (`hco`) is a command-line tool that gives each feature in your Git repository its own team of coding agents. Claude Code leads the work, Codex reviews the plan and the result, and fresh Claude Code workers handle individual tasks.
+
+Run `hco demo` to open a team that waits for your first task. You can talk to any agent directly. [HCOM](https://github.com/aannoo/hcom) carries messages between agents, and **tmux** keeps their terminal windows running when you disconnect.
+
+[Install](#one-line-install) · [Try it](#try-it-in-a-repository) · [Switch windows](#monitor-and-reconnect) · [Browse reviews](#read-the-review-history)
+
+```mermaid
+sequenceDiagram
+    accTitle: From a feature request to a reviewed change
+    accDescr: The Claude Code lead asks Codex to critique the plan, assigns approved tasks to Claude workers, integrates their changes, and reviews the result independently with Codex before reporting back to you.
+    actor U as You
+    participant L as Claude Code lead
+    participant C as Codex reviewer
+    participant W as Claude workers
+    U->>L: Give a task
+    L->>C: Share the plan
+    C-->>L: Critique or approve
+    L->>W: Assign approved tasks
+    W-->>L: Return changes and test results
+    L->>C: Share the integrated result
+    C-->>L: Findings or approval
+    L-->>U: Report and checks
+```
+
+Both the lead and Codex review the integrated changes independently. If either finds a problem, the lead coordinates fixes and another review. If problems remain at the review limit or the team needs your approval, the lead reports what’s blocking progress.
+
+## Try it in a repository
+
+**TL;DR** After [installation](#one-line-install), run this anywhere in a Git checkout.
 
 ```bash
 hco demo
 ```
 
-You’ll land in the Claude Code lead window. Conductor also opens an independent Codex reviewer and an [HCOM](https://github.com/aannoo/hcom) dashboard. HCOM carries messages between agents. The tmux terminal manager keeps their windows alive.
+`demo` is a feature name you choose. A fresh team **waits for your instructions**. You land in the Claude Code lead’s window, with Codex and the HCOM dashboard in their own windows.
 
-A name alone opens a fresh team **without sending either agent a task**. After local setup, type your request in Claude. Even with a saved plan, a fresh team waits for you to ask it to resume. Reattaching to a running team leaves its current work alone.
+For a first task, type this in Claude Code.
 
-Once assigned, the lead coordinates planning, independent review, authorized implementation and final checks. The lead is instructed to report the outcome and how you can verify it, then wait for your next request. This ends the task and leaves the windows open.
+> Find the test commands for this repository. Ask Codex to verify them, then tell me how to run one test. Don’t run tests or edit project files.
 
-Press **Ctrl+b**, release, then press **w** to choose a window or **d** to detach. Run `hco demo` again to reconnect. Use a different name for each feature.
+Press **Ctrl+b**, release, then press **w** to pick a window or **d** to detach. Run `hco demo` again to reconnect. **Detaching keeps the agents running.** A new team with a saved plan waits for you to ask it to resume.
 
-## Optional unattended permissions
-
-**TL;DR** Use `--yolo` only in an externally isolated, disposable environment. It disables Claude permission checks and removes both Codex command approval and sandbox protection. This includes the reviewer, whose read-only role is an instruction. Processes can access files and credentials available to your account.
-
-```bash
-hco demo -j 2 --yolo
-```
-
-This starts an idle team with a two-worker cap. The Claude Code lead and later Claude workers get [`--dangerously-skip-permissions`](https://code.claude.com/docs/en/cli-reference). The reviewer gets [Codex's `--dangerously-bypass-approvals-and-sandbox`](https://developers.openai.com/codex/cli/reference/), also called `--yolo`. Login, first-use or trust prompts may still appear. Required project approvals and task boundaries still apply.
-
-Check `hco demo -l` for the active mode. Detaching preserves it. A running team cannot switch modes. Exit the entire team and launch without `--yolo` to restore your normal tool settings. Conductor never saves this choice in the feature folder.
-
-## Quick example
-
-**TL;DR** To give Claude a task directly from the terminal, include the request the first time you start a feature. Try this in any repository.
-
-```bash
-hco test-guide "Find the test commands for this repository. Ask Codex to verify them, then summarize without running tests or editing code."
-```
-
-From another terminal in the same checkout, run `hco test-guide -l` to see the team or `hco test-guide --codex` to talk to the reviewer. Reopen with `hco test-guide` alone. The quoted request is only for a new feature.
-
-First launch creates `.hcom-local/` at the repository root. If Git does not already ignore that folder, Conductor adds one `/.hcom-local/` line to `.gitignore`. The plan lives at `.hcom-local/test-guide/PLAN.md`. To prepare files without starting agents, use `hco demo --init`.
+First launch creates a Git-ignored folder at `.hcom-local/demo/` for the plan, progress, reviews and message history. Each feature name gets its own folder. If needed, HCO adds `/.hcom-local/` to the repository’s `.gitignore`.
 
 ## One-line install
 
-**TL;DR** On Linux with curl and Bash, run this once to check prerequisites and install `hco` for your user.
+**TL;DR** Install once per Linux user. You’ll need Bash, curl, Python 3.9+, Git, tmux, HCOM, Claude Code and Codex.
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/CansWang/hcom-conductor/main/install.sh | bash
@@ -48,13 +54,90 @@ curl -fsSL https://raw.githubusercontent.com/CansWang/hcom-conductor/main/instal
 
 This executes the [installer](install.sh) from the main branch. To check without installing, replace `| bash` with `| bash -s -- --check`. To review the script locally first, download it, inspect it and run `bash install.sh --check`.
 
-The installer checks Python 3.9+, Git, tmux, HCOM, Claude Code and Codex. It reports missing or broken commands together and stops before installing Conductor. It prints suggested fixes without running them. After fixing the prerequisites, rerun the same command. Version checks do not verify account access.
+The installer checks dependencies first. If any are missing or broken, it stops and suggests fixes. Rerun the command after fixing them. Sign in to Claude Code and Codex separately, then [try your first task](#try-it-in-a-repository).
+
+<details>
+<summary>Install location, shell settings and updates</summary>
 
 On a fresh install, the script clones into `~/.hco` and links `~/.local/bin/hco`. If the directory is missing it creates it. If the shell's command search path (`PATH`) lacks that directory, the script adds a guarded entry to Bash's `.bashrc`, Zsh's `.zshrc`, Fish's `config.fish` or the `.profile` used by sh and Dash. It respects exported `ZDOTDIR` and `XDG_CONFIG_HOME`. Unknown shells and linked profile files get a warning and no profile edit.
 
 Use `| bash -s -- --shell zsh` to override detection, or `| bash -s -- --no-modify-path` to leave profiles alone. Reopen the terminal or run the printed activation command, then try `hco --help`. A repeat install preserves an existing Conductor link. Update a default checkout with `git -C ~/.hco pull --ff-only`.
 
-Sign in to Claude Code and Codex before starting a session. Existing `hcom-project` installations also support the examples above using the longer command name.
+Existing `hcom-project` installations also support the examples above using the longer command name.
+
+</details>
+
+## Monitor and reconnect
+
+**TL;DR** Use the feature name to reconnect. From another terminal in the same checkout, add a role flag to jump straight to an agent.
+
+| Command | What happens |
+| --- | --- |
+| `hco demo` | Reconnect to the team or start a fresh one if it has stopped |
+| `hco demo -l` | List windows, worker slots and review progress |
+| `hco demo --claude` | Talk to the Claude Code lead |
+| `hco demo --codex` | Talk to the Codex reviewer |
+| `hco demo --dashboard` | Watch HCOM activity |
+| `hco demo -v work-A` | Visit the worker handling task A |
+| `hco demo --reviews` | Refresh the local review index and print its path |
+
+The monitoring flags never launch agents. Clients attached to the same tmux session share the selected window. Reattaching leaves closed windows closed. Keep the helper checkout in place while using its symbolic link.
+
+To prepare files without starting a team, use `hco demo --init`. To **start work immediately**, include a quoted request when creating a new feature.
+
+```bash
+hco test-guide "Find the test commands for this repository. Ask Codex to verify them, then summarize without running tests or editing code."
+```
+
+Reopen that feature with `hco test-guide`. Give follow-up instructions directly to the lead.
+
+## Plan, delegate and review
+
+**TL;DR** The team shares one `PLAN.md`. The lead can run independent tasks in parallel. Tasks with dependencies wait until their prerequisites are ready.
+
+The lead drafts the plan and asks Codex for a critique. After agreement and any required user approvals, the lead can assign each task to a fresh Claude worker in a **Git worktree**, a separate checkout of the same repository. The lead integrates and tests the changes, then both original sessions review the same result. After reporting the outcome and a check you can run, the lead waits for your next request.
+
+[Limit workers](#limit-parallel-workers) · [Set review rounds](#set-review-rounds) · [Read review history](#read-the-review-history) · [Unattended permissions](#optional-unattended-permissions)
+
+```text
+.hcom-local/
+  PROTOCOL.md           instructions shared across features
+  PLAN.template.md      starting point for new plans
+  README.md             local usage
+  my-feature/
+    PLAN.md             shared specification and dependencies
+    STATUS.md           assignments, decisions and approvals
+    reports/            worker evidence
+    reviews/            review records
+    bus/                private HCOM state
+```
+
+Adapt the local copies of the [workflow](templates/PROTOCOL.md) and [plan template](templates/PLAN.template.md) for your repository. Launching another feature restores missing templates and leaves existing copies intact. Use `hco --install /path/to/repository` to prepare only the shared folder and templates.
+
+After approval and once dependencies are met, the lead can send a task to an existing clean, separate Git worktree of the same repository.
+
+```bash
+hco demo --worker A /absolute/path/to/worktree
+```
+
+A worker receives the plan path and revision in a fresh session. The launcher checks the worktree and active windows for that feature. Beyond the [configured review checks](#set-review-rounds), approvals, dependencies and completion reporting rely on agent instructions. The launcher does not enforce permissions or isolate filesystem access. Coordinate overlapping edits across features. The launcher disables HCOM workspace auto-trust and requests that the Codex workspace-write network override stay disabled.
+
+## Limit parallel workers
+
+**TL;DR** The lead can start up to three Claude workers per feature by default. Use `-j N` or `--max-workers N` to choose a lower or higher ceiling. A new feature starts with zero workers.
+
+```bash
+hco demo -j 2           # Open or resume with a two-worker cap
+hco demo -l             # Show usage, remaining slots and open windows
+hco demo --init -j 0    # Pause new workers without attaching
+hco demo --init -j 2    # Allow up to two workers again
+```
+
+The setting stays in `.hcom-local/demo/max-workers`. Reducing it leaves existing workers running. A worker still occupies a slot while idle. Preserve its output and exit the session when done. The lead, reviewer and dashboard use no worker slots.
+
+Conductor checks both the feature cap and the total number of workers across features on the same tmux server. The second ceiling uses the launching process's allowed logical processors and any visible Linux cgroup v2 CPU quotas, rounded down with at least one slot. These are session counts. They do not limit threads inside a worker, account for other programs, or cover independent tmux servers.
+
+If either limit is full, `--worker` exits with an explanation. The lead tracks pending tasks in `STATUS.md` and retries when capacity is available. There is no background queue. Direct launches outside Conductor bypass these checks.
 
 ## Set review rounds
 
@@ -100,64 +183,17 @@ Each page shows the original request, Codex comments, the Claude lead's independ
 
 The lead runs `hco demo --record-review` after each exchange. It accepts one JSON object on standard input with `stage` (`plan` or `final`), `revision`, integer HCOM message event IDs `request` and `reply`, verdicts `lead` and `codex` (each `APPROVED` or `CHANGES`), and nonempty text fields `assessment`, `response` and `resolution`. HCO copies both messages from this feature's HCOM database and refuses missing messages. It trusts the lead to cite the correct exchange and report accurate verdicts. Recording depends on the lead running the command.
 
-## Limit parallel workers
+## Optional unattended permissions
 
-**TL;DR** The lead can start up to three Claude workers per feature by default. Use `-j N` or `--max-workers N` to choose a lower or higher ceiling. A new feature starts with zero workers.
-
-```bash
-hco demo -j 2           # Open or resume with a two-worker cap
-hco demo -l             # Show usage, remaining slots and open windows
-hco demo --init -j 0    # Pause new workers without attaching
-hco demo --init -j 2    # Allow up to two workers again
-```
-
-The setting stays in `.hcom-local/demo/max-workers`. Reducing it leaves existing workers running. A worker still occupies a slot while idle. Preserve its output and exit the session when done. The lead, reviewer and dashboard use no worker slots.
-
-Conductor checks both the feature cap and the total number of workers across features on the same tmux server. The second ceiling uses the launching process's allowed logical processors and any visible Linux cgroup v2 CPU quotas, rounded down with at least one slot. These are session counts. They do not limit threads inside a worker, account for other programs, or cover independent tmux servers.
-
-If either limit is full, `--worker` exits with an explanation. The lead tracks pending tasks in `STATUS.md` and retries when capacity is available. There is no background queue. Direct launches outside Conductor bypass these checks.
-
-## Monitor and reconnect
-
-**TL;DR** Omit the request to reattach. To choose a running window, use a role flag. Monitoring commands never start agents.
+**TL;DR** Use `--yolo` only in an externally isolated, disposable environment. It disables Claude permission checks and removes both Codex command approval and sandbox protection. This includes the reviewer, whose read-only role is an instruction. Processes can access files and credentials available to your account.
 
 ```bash
-hco demo
-hco demo -l
-hco demo --claude
-hco demo --codex
-hco demo --dashboard
-hco demo -v work-A
+hco demo -j 2 --yolo
 ```
 
-Inside tmux, press Ctrl+b and then w for the window picker, l to toggle windows, or d to detach. Complete any login and trust prompts in the appropriate window. Clients sharing a tmux session share its selected window. Reattaching does not restart an individual closed agent. If the entire session ends, the next ordinary launch starts new agents using the saved files. Keep the helper checkout in place while using its symbolic link.
+This starts an idle team with a two-worker cap. The Claude Code lead and later Claude workers get [`--dangerously-skip-permissions`](https://code.claude.com/docs/en/cli-reference). The reviewer gets [Codex's `--dangerously-bypass-approvals-and-sandbox`](https://developers.openai.com/codex/cli/reference/), also called `--yolo`. Login, first-use or trust prompts may still appear. Required project approvals and task boundaries still apply.
 
-## Plan, delegate and review
-
-**TL;DR** The lead owns one plan. Codex critiques it. Approved independent tasks can run in separate Git worktrees. Both original sessions review the integrated result.
-
-```text
-.hcom-local/
-  PROTOCOL.md           instructions shared across features
-  PLAN.template.md      starting point for new plans
-  README.md             local usage
-  my-feature/
-    PLAN.md             shared specification and dependencies
-    STATUS.md           assignments, decisions and approvals
-    reports/            worker evidence
-    reviews/            review records
-    bus/                private HCOM state
-```
-
-Adapt the local copies of the [workflow](templates/PROTOCOL.md) and [plan template](templates/PLAN.template.md) for your repository. Launching another feature restores missing templates and leaves existing copies intact. Use `hco --install /path/to/repository` to prepare only the shared folder and templates.
-
-After approval and once dependencies are met, the lead can send a task to an existing clean, separate Git worktree of the same repository.
-
-```bash
-hco demo --worker A /absolute/path/to/worktree
-```
-
-A worker receives the plan path and revision in a fresh session. The launcher checks the worktree and active windows for that feature. Beyond the [configured review checks](#set-review-rounds), approvals, dependencies and completion reporting rely on agent instructions. The launcher does not enforce permissions or isolate filesystem access. Coordinate overlapping edits across features. The launcher disables HCOM workspace auto-trust and requests that the Codex workspace-write network override stay disabled.
+Check `hco demo -l` for the active mode. Detaching preserves it. A running team cannot switch modes. Exit the entire team and launch without `--yolo` to restore your normal tool settings. Conductor never saves this choice in the feature folder.
 
 ## Verification
 
