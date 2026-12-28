@@ -1,16 +1,18 @@
-# hcom-project
+# HCOM Conductor
 
 **TL;DR** Start a Claude Code lead, a Codex reviewer and an HCOM dashboard from a Git checkout. Use one command to reopen a feature, jump to a role or launch a fresh worker.
 
-HCOM carries messages between interactive agents. The tmux terminal manager keeps their windows alive when you disconnect. Each checkout and feature gets a distinct session, even when different repositories use the same feature name.
+HCOM Conductor provides the `hcom-project` command. [HCOM](https://github.com/aannoo/hcom) carries messages between interactive agents. The tmux terminal manager keeps their windows alive when you disconnect. Each checkout and feature gets a distinct session, even when different repositories use the same feature name.
 
 ## Quick start
 
 **TL;DR** Put the executable on your shell's search path once. Run it inside any development checkout. No per-repository installer is required.
 
-Use Linux with Python 3.9 or later, Git, tmux, HCOM, Claude Code and Codex. Authenticate both agents first. The helper uses only the Python standard library. From this helper's checkout, run the following once if you use `~/.local/bin` on your search path.
+Use Linux with Python 3.9 or later, Git, tmux, HCOM, Claude Code and Codex. Authenticate both agents first. The helper uses only the Python standard library. For a fresh installation with `~/.local/bin` on your search path, run the following once.
 
 ```bash
+git clone git@github.com:CansWang/hcom-conductor.git
+cd hcom-conductor
 mkdir -p ~/.local/bin
 ln -s "$PWD/hcom-project" ~/.local/bin/hcom-project
 ```
