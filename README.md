@@ -58,8 +58,8 @@ First launch creates a Git-ignored folder at `.hcom-local/demo/` for the plan, p
 | `hco demo --dashboard` | Watch HCOM activity |
 | `hco demo -v work-A` | Visit the worker handling task A |
 | `hco demo --reviews` | Refresh the review index and print its path |
-| `hco -r` | Pick a stopped feature by number, then type its name to confirm permanent deletion |
-| `hco demo --remove` | Skip the picker and confirm permanent deletion of `demo` |
+| `hco -r` | Pick a stopped feature by number, then press Enter twice to confirm permanent deletion |
+| `hco demo --remove` | Skip the picker and press Enter twice to permanently delete `demo` |
 
 [Switch windows and reconnect](#monitor-and-reconnect) · [What removal deletes](#list-and-remove-saved-features)
 
@@ -114,7 +114,7 @@ hco demo --remove    # Skip the picker and confirm a specific feature
 
 Before removing a feature, exit its agents and dashboard. Detaching keeps them running. If you use more than one tmux server, check the others too. HCO refuses removal if it detects a running team or cannot check the server.
 
-Both removal commands show the exact path and ask you to type the feature name. **This permanently deletes everything in that feature folder**, including the plan, reports, review history and HCOM messages. Save anything you need first. Other features, shared templates, Git branches and separate worktrees stay in place.
+After you select a feature, HCO shows its exact path. **Press Enter twice** to confirm. The Enter that submits the feature number only selects it. Press **Ctrl+C** at either confirmation prompt to cancel. **This permanently deletes everything in that feature folder**, including the plan, reports, review history and HCOM messages. Save anything you need first. Other features, shared templates, Git branches and separate worktrees stay in place.
 
 ## Plan, delegate and review
 

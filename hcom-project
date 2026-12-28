@@ -166,8 +166,10 @@ def remove_feature(folder, snapshot):
 
     check(snapshot)
     print(f"Permanently delete {folder} and everything inside it, including plans, reviews, reports and messages?")
-    if prompt_choice(f"Type {folder.name} to confirm, or press Enter to cancel: ") != folder.name:
-        sys.exit("Cancelled. Nothing removed.")
+    for prompt in ("Press Enter twice to confirm or Ctrl+C to cancel: ",
+                   f"Press Enter again to delete {folder} or Ctrl+C to cancel: "):
+        if prompt_choice(prompt) != "":
+            sys.exit("Cancelled. Nothing removed.")
 
     # The team may have started while the prompt was open.
     with directory_lock(folder.parent), directory_lock(folder):
@@ -623,7 +625,7 @@ def main():
     mode.add_argument("--init", action="store_true", help="create files only")
     mode.add_argument("-l", "--list", action="store_true", help="list saved features, or open windows for a named feature")
     mode.add_argument("--projects", action="store_true", help="list saved features in this checkout")
-    mode.add_argument("-r", "--remove", action="store_true", help="pick or name a stopped feature to delete after confirmation")
+    mode.add_argument("-r", "--remove", action="store_true", help="pick or name a stopped feature, then press Enter twice to delete")
     mode.add_argument("-v", "--view", metavar="ROLE", help="jump to claude, codex, dashboard or an exact window name such as work-A")
     for role in ("claude", "codex", "dashboard"):
         mode.add_argument("--" + role, dest="view", action="store_const", const=role,
