@@ -4,7 +4,7 @@
 
 Run `hco demo` to open a team that waits for your first task. You can talk to any agent directly. [HCOM](https://github.com/aannoo/hcom) carries messages between agents, and **tmux** keeps their terminal windows running when you disconnect.
 
-[Install](#one-line-install) · [Try it](#try-it-in-a-repository) · [Common commands](#common-commands) · [Saved features](#list-and-remove-saved-features) · [Recover a stalled review](#resolve-a-blocked-plan) · [Browse reviews](#read-the-review-history)
+[Install](#one-line-install) · [Try it](#try-it-in-a-repository) · [Common commands](#common-commands) · [Saved features](#list-and-remove-saved-features) · [Planning recovery](#resolve-a-blocked-plan) · [Final review recovery](#resolve-a-blocked-final-review) · [Browse reviews](#read-the-review-history)
 
 ```mermaid
 sequenceDiagram
@@ -26,7 +26,11 @@ sequenceDiagram
     W-->>L: Return changes and test results
     L->>C: Share the integrated result
     C-->>L: Findings or approval
-    L-->>U: Report and checks
+    opt Final review still blocked at its limit
+        L-->>U: Report failed checks and remaining findings
+        U->>L: Accept the reviewed result, extend review, or pause
+    end
+    L-->>U: Report outcome and checks
 ```
 
 Both the lead and Codex review the integrated changes independently. If either finds a problem, the lead coordinates fixes and another review. If problems remain at the review limit or the team needs your approval, the lead reports what’s blocking progress.
@@ -64,6 +68,8 @@ First launch creates a Git-ignored folder at `.hcom-local/demo/` for the plan, p
 | `hco demo -v work-A` | Visit the worker handling task A |
 | `hco demo --accept-plan` | Accept a blocked revision and record outstanding findings |
 | `hco demo --extend-review plan 1` | Allow one extra planning round for this feature |
+| `hco demo --accept-final` | Accept the last reviewed implementation with open findings |
+| `hco demo --extend-review final 2` | Allow two extra rounds in the current final review |
 | `hco demo --reviews` | Refresh the review index and print its path |
 | `hco -r` | Pick a stopped feature by number, then press Enter twice to confirm permanent deletion |
 | `hco demo --remove` | Skip the picker and press Enter twice to permanently delete `demo` |
@@ -179,11 +185,11 @@ If either limit is full, `--worker` exits with an explanation. The lead tracks p
 hco demo -p 2 -f 3 -j 2
 ```
 
-Use `-p` (`--plan-reviews`) and `-f` (`--final-reviews`) independently. Each defaults to one and accepts positive integers. Either flag turns on recorded checks for both stages. Settings persist per feature under `.hcom-local/demo/reviews/required.json`. Omitted settings keep their saved values. Exit the team before changing them. Use `--init` to save settings without starting agents. A checkout can set a limit per stage in `.hcom-local/.review-limit`. A user can grant extra planning rounds to one feature without changing this file.
+Use `-p` (`--plan-reviews`) and `-f` (`--final-reviews`) independently. Each defaults to one and accepts positive integers. Either flag turns on recorded checks for both stages. Settings persist per feature under `.hcom-local/demo/reviews/required.json`. Omitted settings keep their saved values. Exit the team before changing them. Use `--init` to save settings without starting agents. A checkout can set a limit per stage in `.hcom-local/.review-limit`. You can grant extra rounds for either stage of one feature without changing this file.
 
 Each round includes the lead's assessment and a distinct Codex response to a linked review request. Both `CHANGES` and `APPROVED` count as completed rounds. Early approval still requires the remaining rounds.
 
-The **minimum** is the number of rounds you require. The **ceiling** is where the team stops to ask you for a decision if the plan still needs work. Planning defaults to a ceiling of three rounds. A lower repository limit brings escalation forward. A higher required planning count raises the ceiling to that minimum. For example, with `-p 2` and the default ceiling, the team can proceed after two rounds if both reviewers approve the current plan. If they request changes, the team has one more round before escalation.
+The **minimum** is the number of rounds you require. The **ceiling** is where the team stops to ask you for a decision if the stage is still blocked. Planning and final review each default to a ceiling of three rounds. A lower repository limit brings escalation forward. A higher required count raises that stage’s ceiling to its minimum. For example, with `-p 2` and the default ceiling, the team can proceed after two rounds if both reviewers approve the current plan. If they request changes, the team has one more round before escalation.
 
 ```sh
 hco demo -l                       # recorded progress in a running team
@@ -227,17 +233,81 @@ hco demo --claude               # switch to the lead of a running team
 | `USER_ACCEPTED` | The lead can assign eligible tasks after any separate approvals. Assign each open finding to a worker and revisit it during final review. |
 | `BLOCKED` | The check exits with a nonzero status. If rounds remain after an extension, have the lead request the next review. Otherwise keep work paused until you decide. |
 
-A changed plan, a newer planning review, or a checkout that no longer descends from the accepted commit invalidates acceptance. Normal integration commits can advance the branch. A new decision resets final progress and preserves earlier reviews. Both reviewers must approve the current integrated result before completion.
+A changed plan, a newer planning review, or a checkout that no longer descends from the accepted commit invalidates acceptance. Normal integration commits can advance the branch. A new planning decision resets final progress and preserves earlier reviews. Final review has its own [recovery choices](#resolve-a-blocked-final-review).
 
 ### Upgrade an existing team
 
 **TL;DR** Keep the same feature name and its saved files. Reopening a running team reattaches to its existing sessions.
 
-1. Run `hco --help` and check for `--accept-plan` and `--extend-review`. For a default installation, update with `git -C ~/.hco pull --ff-only`.
+1. Run `hco --help` and check for `--accept-plan`, `--accept-final` and `--extend-review`. For a default installation, update with `git -C ~/.hco pull --ff-only`.
 2. Compare `.hcom-local/PROTOCOL.md` with the [current protocol](templates/PROTOCOL.md). HCO preserves customized copies. Merge the recovery instructions while keeping repository-specific approval rules.
 3. Ask the lead and reviewer to recheck the plan. If old session instructions still impose a fixed limit, save progress in `STATUS.md` and let active workers finish. Exit the old team, including the dashboard. Run `hco demo` to open a fresh team for the same feature and explicitly ask the lead to resume from the saved plan and status. Avoid `--remove`, which deletes the feature history.
 
 These commands rely on the same trusted local account as review recording. HCO instructs agents to leave decisions to you. It cannot authenticate who types a confirmation or protect files from other processes with your permissions.
+
+## Resolve a blocked final review
+
+**TL;DR** Run `hco demo --check-reviews final`. When the final review reaches its limit, you can accept the exact reviewed implementation with open findings, allow more rounds, or pause. The planning check must still pass.
+
+For example, if the third review requests changes, read the unresolved findings and any failed tests in the lead’s report. Choose one action from the project checkout.
+
+| Choice | Command | What happens |
+| --- | --- | --- |
+| Accept | `hco demo --accept-final` | Records `Final USER_ACCEPTED` for the current commit and last reviewed implementation. The lead reports the unresolved findings and actual test results. |
+| Extend | `hco demo --extend-review final 2` | Raises the current ceiling from three to five. The lead may coordinate fixes and request another review. The check stays blocked until both reviewers approve or you accept the reviewed result. |
+| Pause | Leave the decision pending | The team waits with its evidence intact. |
+
+Confirm the displayed commit and type the first 12 characters of the **final revision**, a space and the remaining findings. A blank line cancels. Ask the lead to resume and rerun `hco demo --check-reviews final`. The decision does not trigger a message, push or deployment.
+
+- If the implementation changed after the latest review, request another review before accepting. Extend first if no rounds remain. HCO checks the plan, Git index, tracked edits and non-ignored untracked files. Ignored files and submodule contents still need separate checks.
+- A different commit, a changed final revision or a later final round invalidates final acceptance. A new planning round or planning decision starts a fresh final review with its own original ceiling. Earlier evidence remains available through `hco demo --reviews`.
+- An extension allows up to the specified number of additional rounds. You may accept a reviewed result during an extension or extend again at the new ceiling. Planning limits, other features and repository settings keep their existing values.
+- Only joint reviewer approval produces `Final APPROVED`. User acceptance preserves failed checks and reviewer verdicts. Only the user should issue either decision command.
+
+## Understand a review
+
+**TL;DR** Each reviewer explains the result in plain language. When a review stalls, the lead shows where each problem starts, what it breaks and how to check a fix before asking you to decide.
+
+Run `hco demo --check-reviews plan` or `hco demo --check-reviews final`. HCO distinguishes a request for changes from a missing round or a changed revision. It shows the last verdicts, identifies earlier findings on a superseded revision and points to the saved report. The lead brings the two assessments together and explains what changed since last time.
+
+Here is an illustrative final review. The order and test are fictional.
+
+> **TL;DR** One click can place two orders. I recommend another round because a customer could pay twice.
+>
+> **Blocker B1 — High — A slow reply can cause a second order**
+>
+> **Goal** A shopper wants to buy one book.
+>
+> **Example** The store saves order 42. The reply takes longer than the app will wait.
+>
+> **Expected** The shopper gets one book and one receipt.
+>
+> **Actual** The app tries again and creates a new order.
+>
+> ```text
+> Expected   Buy once -> save #42 -> receipt for #42
+>
+> Actual     Buy once -> save #42 -> reply arrives late
+>                                     |
+>                                     v
+>                           retry -> save #43  <-- second order
+>
+> Proposed   retry with #42 -> find #42 -> resend receipt
+> ```
+>
+> **Impact** The store could charge the shopper twice.
+>
+> **Evidence** In this example, the delayed-reply test found two orders for a single click.
+>
+> **Fix** Give each purchase a number and reuse it on every retry.
+>
+> **Verify** Delay the first reply, retry the same purchase and check for exactly one order and one charge.
+>
+> **Decision** Extend final review by one round to verify the fix. Accepting leaves the double-charge risk open. Pausing keeps the work on hold.
+
+For planning, the same format identifies conflicting requirements or missing decisions. A predicted outcome must be labeled as a prediction. For a passing round, reviewers explain what worked, the evidence and any limits.
+
+HCO [instructs both agents](templates/PROTOCOL.md#explain-every-review) and checks the structure of their reports and the lead’s summary. It flags missing sections, drawings and omitted blocker identifiers. The lead must address gaps in the handoff. The checks cannot judge whether a drawing is accurate or an explanation is clear. Formatting warnings do not alter verdicts, spend review rounds or rewrite old reports.
 
 ## Read the review history
 

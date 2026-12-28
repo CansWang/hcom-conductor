@@ -325,14 +325,16 @@ class ReviewState:
 
     def __init__(self, folder, counts, history=None, *, recording=False):
         self.rows = {"plan": [], "final": []}
-        self.required = counts["plan"]
-        self.limit = review_limit(folder.parent)
-        self.plan_limit = max(self.required, min(3, self.limit or 3))
-        self.acceptance = None
+        self.required = counts
+        self.repository_limit = review_limit(folder.parent)
+        default = min(3, self.repository_limit or 3)
+        self.initial = {stage: max(n, default) for stage, n in counts.items()}
+        self.limits = self.initial.copy()
+        self.accepted = dict.fromkeys(counts)
         self.decisions = decisions(folder)
         pending = list(reversed(self.decisions))
-        # Existing repositories may have recorded more than three rounds.
-        historical_limit = self.limit
+        # Older records may predate the default ceiling. Enforce it on new writes.
+        self.history_limits = dict.fromkeys(counts, self.repository_limit)
         previous = 0
         if history is None:
             history = review_history(folder)
@@ -349,29 +351,32 @@ class ReviewState:
             except (ValueError, TypeError, KeyError):
                 sys.exit(f"Invalid, repeated or out-of-order review at line {number}")
             if stage == "plan":
-                self.rows["final"].clear()
-                self.acceptance = None
-                cap = self.plan_limit if recording and number == len(history) else historical_limit
-                if cap and len(self.rows["plan"]) >= cap:
-                    sys.exit("Planning limit reached. Ask the user to accept, extend or pause.")
-            else:
-                if not self.acceptance and not approved(self.rows["plan"], 1):
-                    sys.exit(f"Premature final review at line {number}")
-                if self.limit and len(self.rows["final"]) >= self.limit:
-                    sys.exit("Repository final review limit exceeded. Escalate to the user.")
+                self.reset_final()
+            elif not self.accepted["plan"] and not approved(self.rows["plan"], 1):
+                sys.exit(f"Premature final review at line {number}")
+            cap = self.limits[stage] if recording and number == len(history) else self.history_limits[stage]
+            if cap and len(self.rows[stage]) >= cap:
+                sys.exit(f"{stage} review limit reached. Ask the user to accept, extend or pause.")
+            self.accepted[stage] = None
             self.rows[stage].append(row)
             previous = reply
             while pending and isinstance(pending[-1], dict) and pending[-1].get("after") == number:
-                decision = pending.pop()
-                self.apply_decision(folder, decision, reply)
-                if decision["extra"]:
-                    historical_limit = self.plan_limit
+                self.apply_decision(folder, pending.pop(), reply)
         if pending:
             sys.exit("Decision log does not match the review history")
 
+    def reset_final(self):
+        self.rows["final"].clear()
+        self.accepted["final"] = None
+        self.limits["final"] = self.initial["final"]
+        self.history_limits["final"] = self.repository_limit
+
     def apply_decision(self, folder, item, reply):
         try:
-            if not (item["feature"] == folder.name and type(item["after"]) is int
+            # Decisions written before final recovery were all planning decisions.
+            stage = item.get("stage", "plan")
+            if not (stage in self.rows and self.rows[stage] and item["feature"] == folder.name
+                    and type(item["after"]) is int
                     and type(item["reply"]) is int and item["reply"] == reply
                     and item["action"] in ("USER_ACCEPTED", "EXTEND")
                     and isinstance(item["findings"], str) and item["findings"].strip()
@@ -382,52 +387,73 @@ class ReviewState:
                 raise ValueError
             datetime.fromisoformat(item["time"])
         except (KeyError, ValueError, TypeError):
-            sys.exit("Invalid planning decision")
-        self.rows["final"].clear()
-        self.acceptance = item if item["action"] == "USER_ACCEPTED" else None
+            sys.exit("Invalid review decision")
+        if stage == "plan":
+            self.reset_final()
+        elif not item["extra"] and item["revision"] != self.rows["final"][-1]["revision"]:
+            sys.exit("Final acceptance does not match the reviewed revision.")
+        self.accepted[stage] = item if item["action"] == "USER_ACCEPTED" else None
         if item["extra"]:
-            self.plan_limit = len(self.rows["plan"]) + item["extra"]
+            ceiling = len(self.rows[stage]) + item["extra"]
+            self.limits[stage] = max(self.required[stage], ceiling)
+            self.history_limits[stage] = self.limits[stage]
 
-    def status(self, folder, revision, tree=None):
-        rounds = self.rows["plan"]
-        if len(rounds) >= self.required:
-            if approved(rounds, self.required) and rounds[-1]["revision"] == revision:
-                return "APPROVED"
-            if self.acceptance and self.acceptance["revision"] == revision:
-                # Integration can advance HEAD. A different starting history needs a new decision.
-                for repo in (folder.parent.parent, tree):
-                    if repo and sp.run(["git", "-C", repo, "merge-base", "--is-ancestor",
-                                        self.acceptance["base"], "HEAD"]).returncode:
-                        return "BLOCKED"
-                return "USER_ACCEPTED"
-        return "BLOCKED"
+    def status(self, folder, stage, revision, tree=None):
+        rounds = self.rows[stage]
+        if len(rounds) < self.required[stage]:
+            return "BLOCKED"
+        if approved(rounds, self.required[stage]) and rounds[-1]["revision"] == revision:
+            return "APPROVED"
+        acceptance = self.accepted[stage]
+        if not acceptance or acceptance["revision"] != revision:
+            return "BLOCKED"
+        root = folder.parent.parent
+        if stage == "final":
+            if output("git", "-C", root, "rev-parse", "--verify", "HEAD^{commit}") != acceptance["base"]:
+                return "BLOCKED"
+        else:
+            # Normal integration can advance HEAD beyond the accepted planning base.
+            for repo in (root, tree):
+                if repo and sp.run(["git", "-C", repo, "merge-base", "--is-ancestor",
+                                    acceptance["base"], "HEAD"]).returncode:
+                    return "BLOCKED"
+        return "USER_ACCEPTED"
 
 
-def decide_plan(folder, extra):
+def decide_review(folder, stage, extra):
     def snapshot():
         counts, _ = review_counts(folder)
         history = review_history(folder)
         state = ReviewState(folder, counts, history)
-        revision = review_revision(folder, "plan")
-        rounds = state.rows["plan"]
-        minimum = max(state.required, min(3, state.plan_limit))
+        if stage == "final":
+            plan = review_revision(folder, "plan")
+            if state.status(folder, "plan", plan) == "BLOCKED":
+                sys.exit("Resolve the planning review before deciding on the final review.")
+        revision = review_revision(folder, stage)
+        rounds = state.rows[stage]
+        minimum = state.initial[stage]
         if len(rounds) < minimum:
-            sys.exit(f"Complete at least {minimum} planning rounds before escalating.")
-        if state.status(folder, revision) != "BLOCKED":
-            sys.exit("The current plan already permits implementation.")
-        if extra and len(rounds) < state.plan_limit:
-            sys.exit(f"Planning already permits round {len(rounds) + 1}. Check the live review instructions.")
+            sys.exit(f"Complete at least {minimum} {stage} rounds before escalating.")
+        if state.status(folder, stage, revision) != "BLOCKED":
+            sys.exit(f"The current {stage} review already passed or was accepted.")
+        if extra and len(rounds) < state.limits[stage]:
+            sys.exit(f"{stage} already permits round {len(rounds) + 1}. Check the live review instructions.")
+        if stage == "final" and not extra and rounds[-1]["revision"] != revision:
+            sys.exit("The implementation changed since review. Have the current revision reviewed first.")
         base = output("git", "-C", folder.parent.parent, "rev-parse", "--verify", "HEAD^{commit}")
-        return revision, base, history, state.decisions, counts, state.plan_limit
+        return revision, base, history, state.decisions, counts, state.limits[stage]
 
     with directory_lock(folder):
         initial = snapshot()
     revision, base, history, records, _, limit = initial
     action = "EXTEND" if extra else "USER_ACCEPTED"
-    print(f"{folder.name}  {action}  plan {revision}  base {base}")
+    print(f"{folder.name}  {action}  {stage} {revision}  base {base}")
     print(f"Review findings: {folder / 'reviews/README.md'}")
     if extra:
-        print(f"Allow {extra} more planning round(s) for this feature only. Current ceiling: {limit}.")
+        print(f"Allow {extra} more {stage} round(s) for this feature only. Current ceiling: {limit}.")
+    elif stage == "final":
+        print("Accept this reviewed implementation with open findings. Failed tests remain failures. "
+              "This does not authorize a push or deployment.")
     else:
         print("Allow implementation with outstanding findings. Final reviews and separate approvals still apply.")
     try:
@@ -438,47 +464,167 @@ def decide_plan(folder, extra):
         sys.exit("Decision cancelled. Supply the displayed revision and findings.")
     with directory_lock(folder):
         if snapshot() != initial:
-            sys.exit("Plan, base or review state changed. Review the new state first.")
-        item = dict(feature=folder.name, action=action, revision=revision, base=base,
+            sys.exit("Revision, base or review state changed. Review the new state first.")
+        item = dict(feature=folder.name, stage=stage, action=action, revision=revision, base=base,
                     after=len(history), reply=history[-1]["reply"], extra=extra,
                     time=datetime.now().astimezone().isoformat(), findings=note[1])
         records.append(item)
         replace_private(folder / "reviews/decisions.jsonl", "".join(json.dumps(r) + "\n" for r in records))
-    print(f"Recorded {action}. Have the lead and reviewer rerun --check-reviews plan. "
+    print(f"Recorded {action}. Have the lead and reviewer rerun --check-reviews {stage}. "
           "Older sessions with fixed instructions need a fresh team.")
 
 
-def check_reviews(folder, counts, through, tree=None):
+# The agents supply the explanation in the existing review fields. The launcher
+# can check its structure, but cannot judge the underlying technical claims.
+ISSUE_FIELDS = ("Goal", "Example", "Expected", "Actual", "Impact", "Evidence", "Fix", "Verify")
+REPORT_RULES = (
+    "Every planning and final review, including passes: both agents start with TL;DR in plain language. "
+    "Explain as to a five-year-old, respectfully. Define jargon before use. Say what changed, what "
+    "works and what still needs checking. Show a small labeled drawing of the important path. "
+    "On CHANGES give each blocking issue its own line starting 'Blocker B1' (stable ID, severity "
+    "and short title). For EACH blocker use these labels, one per line: " + ", ".join(ISSUE_FIELDS) + ". "
+    "First explain who needs what and give one concrete input. Draw expected and actual paths in a "
+    "fenced text diagram with the break marked, then explain the consequence, proposed fix, and exact "
+    "check that would close it. Add a before/after drawing when helpful. Keep essential connections. "
+    "Label predictions, examples and observations. Cite a plan section, file, test or command with its "
+    "result under Evidence. Separate suggestions from blockers. If approved, give Evidence and remaining "
+    "limits without inventing a blocker. "
+    "Codex: use this format in your reply. Lead: use it in your independent assessment, then put the "
+    "combined user report first in resolution. Reuse each blocker ID. Include prior outcomes and both "
+    "verdicts. Self-check the format before submitting. Before asking for a decision, show that report "
+    "in chat with the stage, round, limit, reviewed vs live revision, choices, risks and recommendation. "
+    "Address report gaps in the handoff without rewriting evidence or consuming another review round. "
+)
+
+
+def report_gaps(row):
+    reported = set()
+    for key, role, changed in (("comments", "Codex", row["codex"] == "CHANGES"),
+                               ("assessment", "Lead", row["lead"] == "CHANGES"),
+                               ("resolution", "Summary", not approved([row], 1))):
+        body = row.get(key)
+        if not isinstance(body, str) or not body.strip():
+            yield f"{role} missing report"
+            continue
+        if not re.match(r"^[#* _-]*TL;DR\b", body.strip(), re.I):
+            yield f"{role} missing TL;DR"
+        if not changed:
+            if not re.search(r"(?im)^[#* _-]*Evidence\b", body):
+                yield f"{role} missing Evidence"
+            continue
+        heading = r"(?im)^[#* _-]*Blocker[ \t]+(?=\S)"
+        ids = set(re.findall(heading + r"([A-Za-z][\w.-]*\d)\b", body))
+        if key == "resolution":
+            for missing_id in sorted(reported - ids):
+                yield f"Summary missing blocker {missing_id}"
+        else:
+            reported.update(ids)
+        blocks = re.split(heading, body)[1:]
+        if not blocks:
+            yield f"{role} missing blocker explanation and drawing"
+        for number, block in enumerate(blocks, 1):
+            missing = [word for word in ISSUE_FIELDS
+                       if not re.search(rf"(?im)^[#* _-]*{word}\b[^\w\n]*\w", block)]
+            drawings = re.findall(r"(?ms)^[ \t]*```(?:text|ascii|plaintext)?[ \t]*\n(.*?)^[ \t]*```", block)
+            if not any(drawing.strip() for drawing in drawings):
+                missing.append("drawing")
+            if missing:
+                yield f"{role} blocker {number} missing {', '.join(missing)}"
+
+
+def show_review(folder, state, stage, revision, status):
+    rounds = state.rows[stage]
+    reminder = ("Both reviewers: start with a plain-language TL;DR. For each Blocker B1, B2, ... "
+                "include a labeled drawing and these lines: " + ", ".join(ISSUE_FIELDS) + ".")
+    if not rounds:
+        print("No review recorded yet.", reminder)
+        return
+    last = rounds[-1]
+    stale = last["revision"] != revision
+    label = "Plan" if stage == "plan" else "Implementation"
+    if status == "USER_ACCEPTED":
+        reason = "You accepted the open findings."
+    elif stale:
+        reason = f"The {label.lower()} changed after review. The previous verdicts apply to the older version."
+    elif status == "APPROVED":
+        reason = "Both reviewers approved this version."
+    elif state.accepted[stage]:
+        reason = "The saved acceptance no longer covers this revision or its starting commit."
+    elif approved(rounds, 1):
+        reason = "Both approved this version, but more required rounds remain."
+    else:
+        who = " and ".join(name for name, key in (("Claude", "lead"), ("Codex", "codex"))
+                           if last[key] == "CHANGES")
+        reason = f"{who} requested changes."
+    print(f"TL;DR  {reason}")
+    print(f"{label} {last['revision'][:12]}  ->  Claude {last['lead']} / Codex {last['codex']}"
+          f"  ->  {status} for {revision[:12]}")
+    gaps = list(report_gaps(last))
+    if gaps:
+        print("Report gaps — " + " | ".join(gaps))
+        print(reminder)
+        print("Lead: fill these gaps in the user explanation. Keep the original evidence and verdicts.")
+    if status != "BLOCKED":
+        return
+    if not approved(rounds, 1):
+        print("Previous review only" if stale else "Why reviewers requested changes")
+        # Use the lead's synthesis when available. Recover context from older
+        # exchanges that only recorded separate reviewer notes.
+        fields = [("Resolution", "resolution")]
+        if any(gap.startswith("Summary") for gap in gaps):
+            if last["lead"] == "CHANGES":
+                fields.append(("Claude", "assessment"))
+            if last["codex"] == "CHANGES":
+                fields.append(("Codex", "comments"))
+        shown = False
+        for name, key in fields:
+            body = last.get(key)
+            if isinstance(body, str) and body.strip():
+                safe = "".join(c for c in body if c.isprintable() or c in "\n\t")
+                print(f"--- {name} ---\n{safe[:4000]}" + ("\n[continued in review history]" if len(safe) > 4000 else ""))
+                shown = True
+        if not shown:
+            print("No explanation was recorded. Ask the reviewers for evidence before deciding.")
+    print(f"Review history: {folder / 'reviews/README.md'}")
+    if len(rounds) >= state.limits[stage]:
+        print("No rounds remain. Lead: explain each blocker with a concrete example and a drawing, then recommend a choice.")
+        if not (stage == "final" and stale):
+            print(f"  Accept  ->  proceed with the risks for this {label.lower()}.")
+        print("  Extend  ->  allow fixes and another review.\n  Pause   ->  wait and keep all evidence.")
+
+
+def check_reviews(folder, counts, through, tree=None, *, explain=False):
     state = ReviewState(folder, counts)
     for stage in ("plan", "final"):
         revision = review_revision(folder, stage)
         rounds = state.rows[stage]
         last = rounds[-1] if rounds else None
         print(f"{stage}: {len(rounds)}/{counts[stage]} required rounds, current revision {revision}", flush=True)
-        if stage == "plan":
-            status = state.status(folder, revision, tree)
-            print(f"Plan {status}. Planning ceiling: {state.plan_limit}.", flush=True)
-            if status == "USER_ACCEPTED":
-                print("Revisit at final review:", state.acceptance["findings"])
-            if status != "BLOCKED":
-                if through == "plan":
-                    return status
-                continue
-            if len(rounds) >= state.plan_limit:
-                sys.exit("Blocked: planning limit reached. Ask the user to --accept-plan, "
-                         "--extend-review plan N or pause.")
-            if state.acceptance:
-                sys.exit("Blocked: accepted revision or base no longer matches.")
-        elif state.limit and len(rounds) >= state.limit and (
-                not approved(rounds, counts[stage]) or last["revision"] != revision):
-            sys.exit(f"Blocked: final reached the repository limit of {state.limit}. Escalate to the user.")
+        status = state.status(folder, stage, revision, tree)
+        label = "Planning" if stage == "plan" else "Final"
+        print(f"{stage.title()} {status}. {label} ceiling: {state.limits[stage]}.", flush=True)
+        if explain and (stage == through or status == "BLOCKED"):
+            show_review(folder, state, stage, revision, status)
+            sys.stdout.flush()
+        if status == "USER_ACCEPTED":
+            note = "Revisit at final review:" if stage == "plan" else "Accepted with open findings:"
+            print(note, state.accepted[stage]["findings"])
+        if status != "BLOCKED":
+            if through == stage:
+                return status
+            continue
+        if len(rounds) >= state.limits[stage]:
+            if stage == "final" and last["revision"] != revision:
+                sys.exit("Blocked: implementation changed. Ask the user to --extend-review final N or pause.")
+            sys.exit(f"Blocked: {stage} limit reached. Ask the user to --accept-{stage}, "
+                     f"--extend-review {stage} N or pause.")
+        if state.accepted[stage]:
+            sys.exit("Blocked: accepted revision or base no longer matches.")
         if not last or last["revision"] != revision:
             sys.exit(f"Blocked: {stage} needs a review of the current revision.")
         if not approved(rounds, 1):
             sys.exit(f"Blocked: {stage} has outstanding changes.")
-        if len(rounds) < counts[stage]:
-            sys.exit(f"Blocked: more {stage} rounds required despite early approval.")
-        print(f"{stage} review requirements met.")
+        sys.exit(f"Blocked: more {stage} rounds required despite early approval.")
 
 
 STAGES = {"plan": "planning", "final": "final"}
@@ -515,8 +661,12 @@ def round_page(row, label, number):
             f"**TL;DR** Claude lead **{row['lead']}** · Codex **{row['codex']}**",
             "[All reviews](../README.md) · [Plan](../../PLAN.md) · [Status](../../STATUS.md)",
             f"Reviewed revision `{row['revision']}` · HCOM #{row['request']} → #{row['reply']}"]
-    for title, key in (("Codex comments", "comments"), ("Claude lead assessment", "assessment"),
-                       ("Response", "response"), ("Resolution and open issues", "resolution"),
+    outcome = "Changes requested" if not approved([row], 1) else "Both approved this round"
+    page.append(f"```text\n{label} {row['revision'][:12]}\n"
+                f"  +-- Claude lead  {row['lead']}\n  +-- Codex        {row['codex']}\n"
+                f"  `-> {outcome}\n```")
+    for title, key in (("Resolution and open issues", "resolution"), ("Codex comments", "comments"),
+                       ("Claude lead assessment", "assessment"), ("Response", "response"),
                        ("Original review request", "request_text")):
         body = row.get(key)
         if not isinstance(body, str) or not body.strip():
@@ -559,9 +709,9 @@ def archive_reviews(folder, counts, new=None, *, quiet=False):
              "**TL;DR** Open a round to read both assessments, the response and the resolution.", "",
              "[Plan](../PLAN.md) · [Status](../STATUS.md)"]
     if state.decisions:
-        lines.extend(["", "## User decisions", "", "Run `--check-reviews plan` for current authorization.", ""])
+        lines.extend(["", "## User decisions", "", "Check current status with `--check-reviews plan` or `--check-reviews final`.", ""])
         for item in state.decisions:
-            lines.append(f"- {item['time']} {item['action']} after exchange {item['after']} "
+            lines.append(f"- {item['time']} {item.get('stage', 'plan')} {item['action']} after exchange {item['after']} "
                          f"on `{item['revision']}` (base `{item['base']}`, extra rounds {item['extra']}) "
                          f"— {item['findings']}")
     pages = {}
@@ -597,16 +747,13 @@ def archive_reviews(folder, counts, new=None, *, quiet=False):
         print(index)
 
 
-def review_prompt(command, folder, counts):
+def review_prompt(command, counts):
     text = (f"Required review rounds: planning {counts['plan']}, final {counts['final']}. "
             "A round is one distinct lead request and linked Codex verdict, with the lead's own assessment. "
             "Run every required round even after early approval. Use a fresh focus each time. "
-            "Only the user can accept a blocked plan or extend planning. Never issue a decision yourself. "
+            "Only the user can accept a blocked plan or implementation or extend either stage. Never issue a decision yourself. "
             "Respect separate repository and core-change approvals. ")
-    limit = review_limit(folder.parent)
-    if limit:
-        text += f"Final review limit: {limit}. Escalate remaining blockers at that limit. "
-    return text + (
+    return text + REPORT_RULES + (
         f"Both roles: after assignment, before each review and after a user decision, run {command} "
         "--check-reviews plan for the live planning ceiling, revision and status. Use the live ceiling "
         "including explicit feature extensions. BLOCKED is expected while reviewing. At the ceiling, "
@@ -615,8 +762,13 @@ def review_prompt(command, folder, counts):
         "On extension, resume with the next linked round. APPROVED or USER_ACCEPTED permits implementation "
         "once separately authorized. USER_ACCEPTED leaves the verdicts intact. Lead: record the decision in "
         "STATUS.md, assign outstanding findings and revisit each during final review. "
-        f"Before final rounds check {command} --check-reviews final. Require both final approvals on the "
-        "current revision with all findings resolved. "
+        f"Both roles: before each final round and after a decision run {command} --check-reviews final "
+        "for the live final ceiling and exact implementation revision. If still BLOCKED at the limit, "
+        f"report open findings and failed tests. Offer {command} --extend-review final N or pause. "
+        f"Only if the last reviewed revision still matches, also offer {command} --accept-final. "
+        "An extension permits more rounds. Finish only with final APPROVED or final USER_ACCEPTED. "
+        "Report user acceptance separately from reviewer approval, retain failed tests and open findings, "
+        "and never infer authorization to publish or deploy. "
         "Include that revision in the request. Codex must put all comments and its verdict in one reply. "
         f"Lead: after EACH exchange pipe one JSON object via stdin to {command} --record-review. "
         "Use exactly these keys: stage (plan or final), revision (reviewed hash), request and reply "
@@ -750,7 +902,8 @@ def main():
                         help="required final rounds before completion (default 1)")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--accept-plan", action="store_true", help="accept a blocked plan with outstanding findings")
-    mode.add_argument("--extend-review", nargs=2, metavar=("plan", "N"), help="allow N additional planning rounds")
+    mode.add_argument("--accept-final", action="store_true", help="accept the last reviewed implementation with open findings")
+    mode.add_argument("--extend-review", nargs=2, metavar=("STAGE", "N"), help="allow N additional plan or final rounds")
     mode.add_argument("--record-review", action="store_true", help="save one review from JSON on stdin")
     mode.add_argument("--reviews", action="store_true", help="refresh the Markdown review index and show its path")
     mode.add_argument("--check-reviews", choices=["plan", "final"], help="check recorded reviews and revision")
@@ -768,13 +921,15 @@ def main():
     mode.add_argument("--worker", nargs=2, metavar=("TASK", "WORKTREE"), help="launch one fresh Claude worker for an authorized task")
     args = parser.parse_intermixed_args()
     os.umask(0o077)
+    stage = "final" if args.accept_final else "plan"
     extra = 0
     if args.extend_review:
         stage, value = args.extend_review
-        if stage != "plan" or not re.fullmatch("[1-9][0-9]*", value):
-            parser.error("use --extend-review plan N with a positive integer")
+        if stage not in STAGES or not re.fullmatch("[1-9][0-9]*", value):
+            parser.error("use --extend-review {plan,final} N with a positive integer")
         extra = int(value)
-    review_command = args.accept_plan or extra or args.record_review or args.reviews or args.check_reviews
+    decision = args.accept_plan or args.accept_final or args.extend_review
+    review_command = decision or args.record_review or args.reviews or args.check_reviews
     setting_reviews = args.plan_reviews is not None or args.final_reviews is not None
     if setting_reviews:
         if any(n is not None and n < 1 for n in (args.plan_reviews, args.final_reviews)):
@@ -830,14 +985,14 @@ def main():
                     parser.error("--record-review expects one JSON object on stdin")
                 if not isinstance(new, dict):
                     parser.error("expected a review object")
-        if args.accept_plan or extra:
+        if decision:
             if not saved_feature(folder):
                 parser.error("decisions require a complete feature")
-            return decide_plan(folder, extra)
+            return decide_review(folder, stage, extra)
         with directory_lock(folder):
             counts, _ = review_counts(folder)
             if args.check_reviews:
-                return check_reviews(folder, counts, args.check_reviews)
+                return check_reviews(folder, counts, args.check_reviews, explain=True)
             return archive_reviews(folder, counts, new)
     viewing = args.list or args.view is not None
     if viewing and (args.goal is not None or args.view == ""):
@@ -890,7 +1045,12 @@ def main():
             if configured or (folder / "reviews/rounds.jsonl").exists() or decisions(folder):
                 state = ReviewState(folder, counts)
                 progress = state.rows
-                print("Plan", state.status(folder, review_revision(folder, "plan")), "ceiling", state.plan_limit)
+                plan = state.status(folder, "plan", review_revision(folder, "plan"))
+                print("Plan", plan, "ceiling", state.limits["plan"])
+                final = "BLOCKED"
+                if plan != "BLOCKED" and progress["final"]:
+                    final = state.status(folder, "final", review_revision(folder, "final"))
+                print("Final", final, "ceiling", state.limits["final"])
                 print("Review rounds recorded:", ", ".join(
                     f"{s} {len(progress[s])}/{counts[s]}" for s in counts))
             else:
@@ -961,7 +1121,7 @@ def main():
             sys.exit("Start from an interactive terminal or use --init")
         # Role context must not submit a user turn. Even a request to wait
         # would otherwise wake an agent and let it infer a task from the repo.
-        common += review_prompt(command, folder, counts)
+        common += review_prompt(command, counts)
         reviewer = common + ("You are the independent Codex reviewer. Stay idle until a user request or "
                              "a review request from the lead. Never initiate work from a project name or an old plan. "
                              "Independently critique the plan and later the integrated result, reply via HCOM, "

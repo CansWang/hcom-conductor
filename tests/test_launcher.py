@@ -800,3 +800,264 @@ time.sleep(45)
             finally:
                 if process.poll() is None:
                     process.kill()
+
+    def blocked_final(self, limit=None, rounds=3):
+        self.prepare_workers(0)
+        reviews = self.review_fixture()
+        if limit:
+            (self.local / ".review-limit").write_text(str(limit))
+        self.archive_round("plan", self.check_stage("plan"), 1)
+        rev = self.check_stage("final")
+        for event in range(3, 3 + 2 * rounds, 2):
+            self.archive_round("final", rev, event, codex="CHANGES", resolution="Timeout test failed")
+        return reviews, rev
+
+    def test_accept_final_preserves_evidence(self):
+        reviews, rev = self.blocked_final()
+        self.attach(self.repo)
+        for args in self.team_calls(3):
+            if "lead" in args or "review" in args:
+                self.assertIn("--accept-final", args[-1])
+                self.assertIn("--extend-review final N", args[-1])
+                self.assertIn("live final ceiling", args[-1])
+        original = (reviews / "rounds.jsonl").read_bytes()
+        self.cmd(APP, "demo", "--accept-final", stdin=f"{rev[:12]} Timeout test failed\n")
+        result = self.cmd(APP, "demo", "--check-reviews", "final")
+        self.assertIn("Plan APPROVED", result)
+        self.assertIn("Final USER_ACCEPTED", result)
+        self.assertIn("Timeout test failed", result)
+        self.assertIn("Final USER_ACCEPTED ceiling 3", self.cmd(APP, "demo", "-l"))
+        self.cmd(APP, "demo", "--reviews")
+        self.assertIn("final USER_ACCEPTED", (reviews / "README.md").read_text())
+        self.assertIn("Timeout test failed", (reviews / "final/round-03.md").read_text())
+        self.assertEqual((reviews / "rounds.jsonl").read_bytes(), original)
+        self.assertEqual(json.loads((reviews / "decisions.jsonl").read_text())["stage"], "final")
+        self.cmd(APP, "demo", "--accept-final", stdin=f"{rev[:12]} duplicate\n", fail=True)
+
+    def test_final_acceptance_stale(self):
+        reviews, rev = self.blocked_final()
+        self.cmd(APP, "demo", "--accept-final", stdin=f"{rev[:12]} risk\n")
+        source = self.repo / "source"
+        source.write_text("untracked")
+        new = self.check_stage("final")
+        self.cmd(APP, "demo", "--accept-final", stdin=f"{new[:12]} changed\n", fail=True)
+        self.cmd("git", "add", source)
+        self.check_stage("final")
+        source.write_text("unstaged")
+        self.check_stage("final")
+        self.cmd("git", "reset", "--quiet", "HEAD", "--", source)
+        source.unlink()
+        self.check_stage("final", passed=True)
+        self.cmd("git", "-c", "user.name=Test", "-c", "user.email=test@example.org",
+                 "commit", "--allow-empty", "-qm", "new base")
+        self.check_stage("final")
+        (reviews.parent / "PLAN.md").write_text("Changed scope")
+        self.cmd(APP, "demo", "--extend-review", "final", "1", stdin=f"{rev[:12]} stale\n", fail=True)
+        self.assertIn("Plan BLOCKED", self.cmd(APP, "demo", "--check-reviews", "final", fail=True))
+
+    def test_extend_final_live_and_reset(self):
+        reviews, rev = self.blocked_final(limit=3)
+        self.attach(self.repo)
+        self.archive_round("final", rev, 9, fail=True)
+        self.cmd(APP, "demo", "--extend-review", "final", "1", stdin=f"{rev[:12]} retry\n")
+        report = self.cmd(APP, "demo", "-l")
+        self.assertIn("Plan APPROVED ceiling 3", report)
+        self.assertIn("Final BLOCKED ceiling 4", report)
+        self.assertEqual((self.local / ".review-limit").read_text(), "3")
+        self.assertFalse((reviews / "required.json").exists())
+        self.archive_round("final", rev, 9, lead="CHANGES")
+        self.archive_round("final", rev, 11, fail=True)
+        (self.repo / "fix").write_text("fixed")
+        new = self.check_stage("final")
+        self.cmd(APP, "demo", "--extend-review", "final", "2", stdin=f"{new[:12]} verify fix\n")
+        self.archive_round("final", new, 11)
+        self.assertIn("Final APPROVED", self.cmd(APP, "demo", "--check-reviews", "final"))
+        self.cmd(APP, "demo", "--accept-final", stdin=f"{new[:12]} unnecessary\n", fail=True)
+        self.record_review("plan", self.check_stage("plan", passed=True), 13)
+        report = self.cmd(APP, "demo", "--check-reviews", "final", fail=True)
+        self.assertIn("final: 0/1", report)
+        self.assertIn("Final ceiling: 3", report)
+        self.cmd(APP, "demo", "--reviews")
+        self.assertIn("superseded", (reviews / "README.md").read_text())
+
+    def test_final_decision_guards(self):
+        reviews, rev = self.blocked_final(rounds=2)
+        for args in (("--accept-final",), ("--extend-review", "final", "1"),
+                     ("--accept-final", "--accept-plan"), ("--extend-review", "final", "0"),
+                     ("--extend-review", "other", "1"), ("--accept-final", "-f", "2")):
+            self.cmd(APP, "demo", *args, stdin=f"{rev[:12]} early\n", fail=True)
+        self.archive_round("final", rev, 7, lead="CHANGES")
+        self.archive_round("final", rev, 9, fail=True)
+        for text in ("", "yes\n", f"{rev[:12]}\n", "wrongprefix issue\n"):
+            self.cmd(APP, "demo", "--accept-final", stdin=text, fail=True)
+        self.assertFalse((reviews / "decisions.jsonl").exists())
+        self.cmd(APP, "demo", "--extend-review", "final", "2", stdin=f"{rev[:12]} issues\n")
+        self.cmd(APP, "demo", "--extend-review", "final", "2", stdin=f"{rev[:12]} twice\n", fail=True)
+        self.cmd(APP, "demo", "--accept-final", stdin=f"{rev[:12]} risk\n")
+        self.check_stage("final", passed=True)
+        self.archive_round("final", rev, 9, codex="CHANGES")
+        self.check_stage("final")
+
+    def test_final_with_legacy_plan_acceptance(self):
+        _, reviews, plan = self.blocked_plan()
+        self.cmd(APP, "demo", "--accept-plan", stdin=f"{plan[:12]} plan issue\n")
+        log = reviews / "decisions.jsonl"
+        item = json.loads(log.read_text())
+        del item["stage"]  # HCO originally recorded plan decisions without a stage
+        log.write_text(json.dumps(item) + "\n")
+        rev = self.check_stage("final")
+        for event in (7, 9, 11):
+            self.archive_round("final", rev, event, codex="CHANGES")
+        self.cmd(APP, "demo", "--accept-final", stdin=f"{rev[:12]} implementation issue\n")
+        report = self.cmd(APP, "demo", "--check-reviews", "final")
+        self.assertIn("Plan USER_ACCEPTED", report)
+        self.assertIn("Final USER_ACCEPTED", report)
+        self.assertIn("3/2 required rounds", report)
+        (reviews.parent / "PLAN.md").write_text("New plan")
+        new = self.check_stage("plan")
+        self.cmd(APP, "demo", "--accept-plan", stdin=f"{new[:12]} updated scope\n")
+        self.assertIn("final: 0/2", self.cmd(APP, "demo", "--check-reviews", "final", fail=True))
+
+    def test_final_confirmation_race(self):
+        reviews, rev = self.blocked_final(limit=2, rounds=2)
+        with sp.Popen([APP, "demo", "--accept-final"], env=self.env, cwd=self.repo, text=True,
+                      stdin=sp.PIPE, stdout=sp.PIPE, stderr=sp.PIPE) as process:
+            try:
+                self.assertTrue(select.select([process.stdout], [], [], 5)[0])
+                self.assertIn(rev, process.stdout.readline())
+                (self.repo / "updated").write_text("Changed while confirming")
+                _, error = process.communicate(f"{rev[:12]} risk\n", timeout=5)
+                self.assertNotEqual(process.returncode, 0)
+                self.assertIn("changed since review", error)
+                self.assertFalse((reviews / "decisions.jsonl").exists())
+            finally:
+                if process.poll() is None:
+                    process.kill()
+
+    def test_final_higher_minimum(self):
+        reviews, rev = self.blocked_final()
+        self.cmd(APP, "demo", "--init", "-f", "4")
+        report = self.cmd(APP, "demo", "--check-reviews", "final", fail=True)
+        self.assertIn("Final ceiling: 4", report)
+        self.cmd(APP, "demo", "--accept-final", stdin=f"{rev[:12]} premature\n", fail=True)
+        self.archive_round("final", rev, 9, codex="CHANGES")
+        self.cmd(APP, "demo", "--extend-review", "final", "1", stdin=f"{rev[:12]} investigate\n")
+        self.archive_round("final", rev, 11, lead="CHANGES")
+        self.cmd(APP, "demo", "--accept-final", stdin=f"{rev[:12]} risk\n")
+        self.check_stage("final", passed=True)
+        self.assertEqual(json.loads((reviews / "required.json").read_text()), {"plan": 1, "final": 4})
+
+    def test_final_decision_invalid_record(self):
+        reviews, rev = self.blocked_final()
+        self.cmd(APP, "demo", "--accept-final", stdin=f"{rev[:12]} known risk\n")
+        log = reviews / "decisions.jsonl"
+        decision = json.loads(log.read_text())
+        for field, value in (("stage", "typo"), ("revision", "0" * 64), ("reply", 100)):
+            with self.subTest(field=field):
+                log.write_text(json.dumps({**decision, field: value}) + "\n")
+                self.cmd(APP, "demo", "--check-reviews", "final", fail=True)
+
+    def test_report_agent_instructions(self):
+        self.start_tmux()
+        self.attach(self.repo)
+        calls = self.team_calls(3)
+        for role in ("lead", "review"):
+            prompt = next(args[-1] for args in calls if role in args)
+            for rule in ("Every planning and final review", "TL;DR", "five-year-old",
+                         "Blocker B1", "Goal, Example, Expected, Actual, Impact, Evidence, Fix, Verify",
+                         "fenced text diagram", "both verdicts", "risks and recommendation",
+                         "without rewriting evidence"):
+                self.assertIn(rule, prompt, role)
+
+    def report_fixture(self):
+        reviews = self.review_fixture()
+        (self.local / ".review-limit").write_text("1")
+        issue = """TL;DR One click can place two orders.
+Blocker B1 — High — Duplicate order
+Goal Place one order per click.
+Example The store saved order 42, but the reply arrived late.
+Expected One order.
+Actual Two orders.
+```text
+Expected   click -> order 42 -> receipt
+Actual     click -> order 42 -> late reply -> retry -> order 43 [break]
+```
+Impact The customer may pay twice.
+Evidence Simulated retry test failed.
+Fix Reuse the same order number.
+Verify Repeat the test and count one saved order."""
+        passed = "TL;DR One click saves one order.\nEvidence The single-click check passed."
+        with sqlite3.connect(reviews.parent / "bus/hcom.db") as db:
+            for event, body in ((2, issue), (4, passed), (6, passed)):
+                db.execute("UPDATE events SET data=? WHERE id=?", (json.dumps({"text": body}), event))
+        db.close()
+        return reviews, issue, passed
+
+    def test_report_plan_blocker(self):
+        reviews, issue, passed = self.report_fixture()
+        plan = self.check_stage("plan")
+        self.archive_round("plan", plan, 1, codex="CHANGES", assessment=passed, resolution=issue)
+        report = self.cmd(APP, "demo", "--check-reviews", "plan", fail=True)
+        for part in ("Codex requested changes", "Claude APPROVED / Codex CHANGES", issue,
+                     "Accept  ->", "Extend  ->", "Pause   ->"):
+            self.assertIn(part, report)
+        self.assertNotIn("Report gaps", report)
+        page = (reviews / "planning/round-01.md").read_text()
+        self.assertLess(page.index("Resolution and open issues"), page.index("Codex comments"))
+        self.assertIn("> Actual     click -> order 42", page)
+        self.assertIn("Changes requested", page)
+        (reviews.parent / "PLAN.md").write_text("Changed after review")
+        stale = self.cmd(APP, "demo", "--check-reviews", "plan", fail=True)
+        self.assertIn("Previous review only", stale)
+        self.assertIn("Accept  ->", stale)
+
+    def test_report_final_and_pass(self):
+        reviews, issue, passed = self.report_fixture()
+        self.archive_round("plan", self.check_stage("plan"), 3, assessment=passed, resolution=passed)
+        report = self.cmd(APP, "demo", "--check-reviews", "plan")
+        self.assertIn("Both reviewers approved this version", report)
+        self.assertNotIn("Report gaps", report)
+        self.assertNotIn("Accept  ->", report)
+        self.assertIn("Both approved this round", (reviews / "planning/round-01.md").read_text())
+        rev = self.check_stage("final")
+        self.archive_round("final", rev, 5, lead="CHANGES", assessment=issue, resolution=issue)
+        result = self.cmd(APP, "demo", "--check-reviews", "final", fail=True)
+        self.assertIn("Claude requested changes", result)
+        self.assertIn("Simulated retry test failed", result)
+        self.assertIn("Accept  ->", result)
+        self.assertNotIn("Report gaps", result)
+        (self.repo / "changed").write_text("new implementation")
+        stale = self.cmd(APP, "demo", "--check-reviews", "final", fail=True)
+        self.assertIn("implementation changed after review", stale)
+        self.assertNotIn("Accept  ->", stale)
+        self.assertIn("Extend  ->", stale)
+
+    def test_report_each_blocker_and_role(self):
+        reviews, issue, _ = self.report_fixture()
+        extra = "\nBlocker B2 — Missing email\nGoal Send a receipt."
+        self.archive_round("plan", self.check_stage("plan"), 1, lead="CHANGES", codex="CHANGES",
+                           assessment="Blocker B3 — Missing evidence", resolution=issue + extra)
+        report = self.cmd(APP, "demo", "--check-reviews", "plan", fail=True)
+        self.assertIn("Lead missing TL;DR", report)
+        self.assertIn("Summary missing blocker B3", report)
+        self.assertIn("Summary blocker 2 missing Example", report)
+        self.assertIn("Verify, drawing", report)
+        self.assertNotIn("Summary blocker 1 missing", report)
+        self.assertNotIn("Codex missing", report)
+        self.assertIn("Blocker B2", (reviews / "planning/round-01.md").read_text())
+
+    def test_report_legacy_and_minimum(self):
+        self.cmd(APP, "demo", "--init", "-p", "2")
+        rev = self.check_stage("plan")
+        self.record_review("plan", rev, 1)
+        report = self.cmd(APP, "demo", "--check-reviews", "plan", fail=True)
+        self.assertIn("more required rounds remain", report)
+        self.assertNotIn("requested changes", report)
+        self.record_review("plan", rev, 3, codex="CHANGES")
+        log = self.local / "demo/reviews/rounds.jsonl"
+        original = log.read_bytes()
+        report = self.cmd(APP, "demo", "--check-reviews", "plan", fail=True)
+        self.assertIn("No explanation was recorded", report)
+        self.assertIn("Codex missing report", report)
+        self.assertNotIn("No rounds remain", report)
+        self.assertEqual(log.read_bytes(), original)

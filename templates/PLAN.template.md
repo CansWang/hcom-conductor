@@ -24,3 +24,4 @@ Describe the integration order and when a dependent worker can start.
 
 Define the end-to-end checks, failure cases and evidence that both reviewers should inspect.
 Include a check for each outstanding planning finding recorded in STATUS.md.
+Keep final review decisions, failed tests and unresolved findings in STATUS.md so the plan revision stays unchanged.
