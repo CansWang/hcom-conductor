@@ -154,6 +154,71 @@ time.sleep(45)
             os.close(master)
             os.close(slave)
 
+    def team_calls(self, count):
+        log = self.base / "calls"
+        for _ in range(200):
+            lines = log.read_text().splitlines() if log.exists() else []
+            if len(lines) >= count:
+                return [json.loads(line)[2] for line in lines]
+            time.sleep(.01)
+        self.fail(f"Expected {count} launches, saw {len(lines)}")
+
+    def test_idle_before_assignment(self):
+        self.start_tmux()
+        self.env["HCO_PERMISSION_MODE"] = "yolo"
+        self.cmd(APP, "demo", "Old request", "--init")
+        before = (self.local / "demo/PLAN.md").read_bytes()
+        self.attach(self.repo)
+        calls = self.team_calls(3)
+        self.assertEqual(len(calls), 3)
+        for args in calls:
+            self.assertNotIn("--hcom-prompt", args)
+            self.assertNotIn("--dangerously-skip-permissions", args)
+            self.assertNotIn("--dangerously-bypass-approvals-and-sandbox", args)
+        lead = next(a for a in calls if "lead" in a)
+        review = next(a for a in calls if "review" in a)
+        self.assertIn("--append-system-prompt", lead)
+        self.assertIn("Wait for an explicit user task", lead[-1])
+        self.assertIn("Stop work and wait for the user", lead[-1])
+        self.assertIn("--hcom-system-prompt", review)
+        self.assertIn("Stay idle", review[-1])
+        self.assertIn("sandbox_workspace_write.network_access=false", review)
+        self.assertEqual(before, (self.local / "demo/PLAN.md").read_bytes())
+        self.cmd(APP, "demo", "--yolo", fail=True)
+        self.assertIn("Team permissions: default", self.cmd(APP, "demo", "-l"))
+
+    def test_yolo_is_scoped_to_live_team(self):
+        tree, = self.prepare_workers(1)
+        session, _ = self.attach(self.repo, "--yolo", "-j", "1")
+        self.assertIn("Team permissions: YOLO", self.cmd(APP, "demo", "-l"))
+        self.assertIn("YOLO", self.cmd("tmux", "show-options", "-t", session, "-v", "status-left"))
+        self.assertEqual(self.attach(self.repo), (session, "lead"))
+        self.cmd(APP, "demo", "--worker", "A", tree)
+        calls = self.team_calls(4)
+        self.assertEqual(len(calls), 4)
+        self.assertIn([], calls)
+        for role in ("lead", "review", "work"):
+            args = next(a for a in calls if role in a)
+            self.assertEqual("--hcom-prompt" in args, role == "work")
+            self.assertEqual("--dangerously-skip-permissions" in args, role != "review")
+            self.assertEqual("--dangerously-bypass-approvals-and-sandbox" in args, role == "review")
+        self.cmd("tmux", "new-session", "-d", "-s", "keep-test-server")
+        self.cmd("tmux", "kill-session", "-t", session)
+        self.attach(self.repo)
+        for args in self.team_calls(7)[4:]:
+            self.assertNotIn("--hcom-prompt", args)
+            self.assertFalse(any(a.startswith("--dangerously-") for a in args))
+        self.assertIn("Team permissions: default", self.cmd(APP, "demo", "-l"))
+        self.assertNotIn("YOLO", self.cmd("tmux", "show-options", "-t", session, "-v", "status-left"))
+
+    def test_startup_only_options(self):
+        for option in (["--init"], ["--install", self.repo], ["--list"], ["--view", "lead"],
+                       ["--worker", "A", self.repo]):
+            with self.subTest(option=option):
+                self.cmd(APP, "demo", "--yolo", *option, fail=True)
+        self.cmd(APP, "demo", "   ", fail=True)
+        self.assertFalse(self.local.exists())
+
     def test_live_windows_and_worktrees(self):
         self.start_tmux()
         other = self.base / "other" / self.repo.name
@@ -187,7 +252,15 @@ time.sleep(45)
             self.assertEqual(Path(bus), root / ".hcom-local/demo/bus")
             if args:
                 self.assertIn("--run-here", args)
-                self.assertIn(str(Path(bus).parent / "PLAN.md"), args[-1])
+                role = args[args.index("--tag") + 1]
+                flag = {"lead": "--append-system-prompt", "review": "--hcom-system-prompt",
+                        "work": "--hcom-prompt"}[role]
+                self.assertIn(str(Path(bus).parent / "PLAN.md"), args[args.index(flag) + 1])
+                self.assertFalse(any(a.startswith("--dangerously-") for a in args))
+                if role == "lead" and root == self.repo:
+                    self.assertIn("Feature request", args[args.index("--hcom-prompt") + 1])
+                elif role != "work":
+                    self.assertNotIn("--hcom-prompt", args)
 
     def prepare_workers(self, count):
         self.start_tmux()

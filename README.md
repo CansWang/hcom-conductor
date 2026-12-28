@@ -6,9 +6,25 @@
 hco demo
 ```
 
-You’ll land in the Claude Code lead window. Type your request there. Conductor also opens an independent Codex reviewer and an [HCOM](https://github.com/aannoo/hcom) dashboard. HCOM carries messages between agents. The tmux terminal manager keeps them running when you disconnect.
+You’ll land in the Claude Code lead window. Conductor also opens an independent Codex reviewer and an [HCOM](https://github.com/aannoo/hcom) dashboard. HCOM carries messages between agents. The tmux terminal manager keeps their windows alive.
+
+A name alone opens a fresh team **without sending either agent a task**. After local setup, type your request in Claude. Even with a saved plan, a fresh team waits for you to ask it to resume. Reattaching to a running team leaves its current work alone.
+
+Once assigned, the lead coordinates planning, independent review, authorized implementation and final checks. The lead is instructed to report the outcome and how you can verify it, then wait for your next request. This ends the task and leaves the windows open.
 
 Press **Ctrl+b**, release, then press **w** to choose a window or **d** to detach. Run `hco demo` again to reconnect. Use a different name for each feature.
+
+## Optional unattended permissions
+
+**TL;DR** Use `--yolo` only in an externally isolated, disposable environment. It disables Claude permission checks and removes both Codex command approval and sandbox protection. This includes the reviewer, whose read-only role is an instruction. Processes can access files and credentials available to your account.
+
+```bash
+hco demo -j 2 --yolo
+```
+
+This starts an idle team with a two-worker cap. The Claude Code lead and later Claude workers get [`--dangerously-skip-permissions`](https://code.claude.com/docs/en/cli-reference). The reviewer gets [Codex's `--dangerously-bypass-approvals-and-sandbox`](https://developers.openai.com/codex/cli/reference/), also called `--yolo`. Login, first-use or trust prompts may still appear. Required project approvals and task boundaries still apply.
+
+Check `hco demo -l` for the active mode. Detaching preserves it. A running team cannot switch modes. Exit the entire team and launch without `--yolo` to restore your normal tool settings. Conductor never saves this choice in the feature folder.
 
 ## Quick example
 

@@ -195,6 +195,16 @@ def connect(target):
     os.execlp("tmux", "tmux", action, "-t", target)
 
 
+def team_mode(target, bus):
+    if output("tmux", "show-environment", "-t", target, "HCOM_DIR") != f"HCOM_DIR={bus}":
+        sys.exit("Existing tmux session belongs to another project")
+    # Only the live team's setting applies. Never infer permission from the
+    # caller's environment, a saved plan, or a previous run of this feature.
+    result = sp.run(["tmux", "show-environment", "-t", target, "HCO_PERMISSION_MODE"],
+                    capture_output=True, text=True)
+    return result.stdout.strip() == "HCO_PERMISSION_MODE=yolo"
+
+
 def view_project(target, role):
     # Match whole names before passing a tmux-generated ID to the client.
     rows = output("tmux", "list-windows", "-t", target, "-F",
@@ -221,6 +231,8 @@ def main():
     parser.add_argument("-j", "--max-workers", type=int, metavar="N",
                         help="save this feature's worker cap (default 3, zero pauses new workers)")
     mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--yolo", action="store_true",
+                      help="DANGER: skip Claude permission checks and bypass Codex approvals and sandbox for this team")
     mode.add_argument("--install", metavar="REPO", type=Path, help="install in a Git checkout, preserving local templates")
     mode.add_argument("--init", action="store_true", help="create files only")
     mode.add_argument("-l", "--list", action="store_true", help="list open windows (* marks the current one)")
@@ -231,6 +243,8 @@ def main():
     mode.add_argument("--worker", nargs=2, metavar=("TASK", "WORKTREE"), help="launch one fresh Claude worker for an approved task")
     args = parser.parse_intermixed_args()
     os.umask(0o077)
+    if args.goal is not None and not args.goal.strip():
+        parser.error("omit the task to open an idle team or supply a nonempty request")
     if args.max_workers is not None:
         if args.max_workers < 0:
             parser.error("--max-workers must be a nonnegative integer")
@@ -260,6 +274,14 @@ def main():
         parser.error("use a project name and view option without a goal")
     if args.worker and (args.goal is not None or not (folder / "PLAN.md").is_file()):
         parser.error("--worker requires an existing project and no new goal")
+    active = not args.init and sp.run(["tmux", "has-session", "-t", target],
+                                      stderr=sp.DEVNULL).returncode == 0
+    yolo = team_mode(target, bus) if active else args.yolo
+    if args.yolo and not yolo:
+        parser.error("cannot change permissions on a running team. Exit that team before starting with --yolo")
+    if yolo:
+        print("WARNING: YOLO team. Claude skips permission checks. Codex bypasses approvals and its sandbox. "
+              "Use only in an externally isolated environment.", file=sys.stderr, flush=True)
     if not viewing:
         bootstrap(root)
         if not ignored(root, folder / "PLAN.md"):
@@ -275,18 +297,23 @@ def main():
     for cmd in required:
         if not shutil.which(cmd):
             sys.exit(f"Missing command: {cmd}")
-    active = sp.run(["tmux", "has-session", "-t", target], stderr=sp.DEVNULL).returncode == 0
-    if active and output("tmux", "show-environment", "-t", target, "HCOM_DIR") != f"HCOM_DIR={bus}":
-        sys.exit("Existing tmux session belongs to another project")
     if viewing:
         if not active:
             sys.exit(f"No running session. Start it with {LAUNCHER} {args.project}")
         if args.list:
+            print("Team permissions:", "YOLO" if yolo else "default")
             print(worker_usage(folder, session)[2])
         return view_project(target, args.view)
-    common = (f"Project {args.project}. Read {local}/PROTOCOL.md before acting. "
-              f"Use {folder}/PLAN.md as the single source of truth and {folder}/STATUS.md for progress. ")
+    common = (f"Project {args.project}. Once assigned, read {local}/PROTOCOL.md before acting. "
+              f"Use {folder}/PLAN.md as the single source of truth and {folder}/STATUS.md for progress. "
+              "Permission settings do not expand task scope or grant required user approvals. ")
     hcom = shutil.which("hcom")
+    claude_args = ["--dangerously-skip-permissions"] if yolo else []
+    # Prevent HCOM from injecting a network override. Codex does not enforce
+    # workspace-write restrictions when its sandbox is disabled.
+    codex_args = ["-c", "sandbox_workspace_write.network_access=false"]
+    if yolo:
+        codex_args.append("--dangerously-bypass-approvals-and-sandbox")
 
     def window(name, cwd, *argv):
         return output("tmux", "new-window", "-d", "-P", "-F", "#{pane_id}",
@@ -322,28 +349,50 @@ def main():
             paths = output("tmux", "list-panes", "-s", "-t", target, "-F", "#{pane_current_path}").splitlines()
             if task in tasks or str(tree) in paths:
                 sys.exit("Task window or workspace already active")
-            pane = window(name, tree, "claude", "--run-here", "--tag", "work", "--hcom-prompt", prompt)
+            if team_mode(target, bus) != yolo:
+                sys.exit("Team changed during worker launch. Check the session and retry.")
+            pane = window(name, tree, "claude", "--run-here", "--tag", "work",
+                          *claude_args, "--hcom-prompt", prompt)
             sp.run(["tmux", "set-option", "-p", "-t", pane, "@hco_task", task], check=True)
         return
 
     if not active:
         if not sys.stdin.isatty():
             sys.exit("Start from an interactive terminal or use --init")
-        reviewer = common + ("You are the independent Codex reviewer. Read the request, then await the lead's "
-                             "planning and final-review messages. Reply via HCOM. Do not edit files or delegate.")
+        # Role context must not submit a user turn. Even a request to wait
+        # would otherwise wake an agent and let it infer a task from the repo.
+        reviewer = common + ("You are the independent Codex reviewer. Stay idle until a user request or "
+                             "a review request from the lead. Never initiate work from a project name or an old plan. "
+                             "Independently critique the plan and later the integrated result, reply via HCOM, "
+                             "then wait. Do not edit files or delegate.")
         command = f"{shlex.quote(str(LAUNCHER))} {args.project}"
         lead = common + (f"You are the Claude Code lead. Coordinate with the review-tagged Codex here. "
+                         "Wait for an explicit user task or instruction to resume. Before that, do not inspect "
+                         "files, infer tasks, send messages, plan, or launch workers. A question alone is not a task. "
+                         "Once assigned, record the user's scope, draft the plan, request independent Codex review "
+                         "and resolve findings within the review limit. After agreement and any required user "
+                         "approvals, carry out authorized work without routine check-ins. "
                          f"Check {command} --list for available slots. The initial feature limit is {worker_limit(folder)}. "
                          f"Launch approved workers only with {command} --worker TASK WORKTREE. "
                          "Never change or bypass the user's limit. Record pending tasks in STATUS.md when full. "
                          "Idle workers still count. After a worker exits, recheck slots and dispatch ready tasks. "
-                         "Begin with planning or recover existing progress. Trigger both independent final reviews.")
+                         "Integrate and verify. You and Codex must independently review the same result. "
+                         "Resolve confirmed findings and repeat verification and reviews within the round limit. "
+                         "Record both verdicts, test results and unresolved issues in STATUS.md. "
+                         "Report completion or blockers and give the user a concrete check to run. "
+                         "Stop work and wait for the user. Do not start a follow-up task on your own.")
+        initial = ["--hcom-prompt", f"User task for this feature:\n{args.goal}"] if args.goal else []
         sp.run(["tmux", "new-session", "-d", "-s", session, "-n", "dashboard", "-c", root,
                 "-e", f"HCOM_DIR={bus}", "-e", "HCOM_AUTO_TRUST_WORKSPACE=0",
+                "-e", "HCO_PERMISSION_MODE=" + ("yolo" if yolo else "default"),
                 "-e", f"PATH={os.environ['PATH']}", shlex.quote(hcom)], check=True)
+        if yolo:
+            sp.run(["tmux", "set-option", "-t", session, "status-left",
+                    "#[bg=red,fg=white,bold] YOLO #[default] "], check=True)
         window("review", root, "codex", "--run-here", "--tag", "review",
-               "-c", "sandbox_workspace_write.network_access=false", "--hcom-prompt", reviewer)
-        window("lead", root, "claude", "--run-here", "--tag", "lead", "--hcom-prompt", lead)
+               *codex_args, "--hcom-system-prompt", reviewer)
+        window("lead", root, "claude", "--run-here", "--tag", "lead",
+               *claude_args, "--append-system-prompt", lead, *initial)
         sp.run(["tmux", "select-window", "-t", session + ":lead"], check=True)
     connect(target)
 
