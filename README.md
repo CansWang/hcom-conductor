@@ -4,7 +4,7 @@
 
 Run `hco demo` to open a team that waits for your first task. You can talk to any agent directly. [HCOM](https://github.com/aannoo/hcom) carries messages between agents, and **tmux** keeps their terminal windows running when you disconnect.
 
-[Install](#one-line-install) · [Try it](#try-it-in-a-repository) · [Switch windows](#monitor-and-reconnect) · [Saved features](#list-and-remove-saved-features) · [Browse reviews](#read-the-review-history)
+[Install](#one-line-install) · [Try it](#try-it-in-a-repository) · [Common commands](#common-commands) · [Saved features](#list-and-remove-saved-features) · [Browse reviews](#read-the-review-history)
 
 ```mermaid
 sequenceDiagram
@@ -44,6 +44,25 @@ Press **Ctrl+b**, release, then press **w** to pick a window or **d** to detach.
 
 First launch creates a Git-ignored folder at `.hcom-local/demo/` for the plan, progress, reviews and message history. Each feature name gets its own folder. If needed, HCO adds `/.hcom-local/` to the repository’s `.gitignore`.
 
+## Common commands
+
+**TL;DR** Run `hco -l` to see all saved features in this checkout. Add a name, as in `hco demo -l`, to see one running team’s windows and progress.
+
+| Command | What it does |
+| --- | --- |
+| `hco -l` | List saved features, including stopped teams |
+| `hco demo` | Reconnect to `demo` or open a fresh team that waits for your task |
+| `hco demo -l` | Show open windows, worker slots and review progress |
+| `hco demo --claude` | Talk to the Claude Code lead |
+| `hco demo --codex` | Talk to the Codex reviewer |
+| `hco demo --dashboard` | Watch HCOM activity |
+| `hco demo -v work-A` | Visit the worker handling task A |
+| `hco demo --reviews` | Refresh the review index and print its path |
+| `hco -r` | Pick a stopped feature by number, then type its name to confirm permanent deletion |
+| `hco demo --remove` | Skip the picker and confirm permanent deletion of `demo` |
+
+[Switch windows and reconnect](#monitor-and-reconnect) · [What removal deletes](#list-and-remove-saved-features)
+
 ## One-line install
 
 **TL;DR** Install once per Linux user. You’ll need Bash, curl, Python 3.9+, Git, tmux, HCOM, Claude Code and Codex.
@@ -70,16 +89,6 @@ Existing `hcom-project` installations also support the examples above using the 
 ## Monitor and reconnect
 
 **TL;DR** Use the feature name to reconnect. From another terminal in the same checkout, add a role flag to jump straight to an agent.
-
-| Command | What happens |
-| --- | --- |
-| `hco demo` | Reconnect to the team or start a fresh one if it has stopped |
-| `hco demo -l` | List windows, worker slots and review progress |
-| `hco demo --claude` | Talk to the Claude Code lead |
-| `hco demo --codex` | Talk to the Codex reviewer |
-| `hco demo --dashboard` | Watch HCOM activity |
-| `hco demo -v work-A` | Visit the worker handling task A |
-| `hco demo --reviews` | Refresh the local review index and print its path |
 
 The monitoring flags never launch agents. Clients attached to the same tmux session share the selected window. Reattaching leaves closed windows closed. Keep the helper checkout in place while using its symbolic link.
 
