@@ -35,7 +35,8 @@ class Install(unittest.TestCase):
                         GIT_CONFIG_KEY_0=f"url.{self.source.as_uri()}.insteadOf",
                         GIT_CONFIG_VALUE_0=URL, GIT_ALLOW_PROTOCOL="file",
                         TMPDIR=str(base))
-        shutil.copy(ROOT / "hcom-project", self.source)
+        for module in ("hcom-project", "hco_context.py", "hco_inbox.py"):
+            shutil.copy(ROOT / module, self.source)
         shutil.copytree(ROOT / "templates", self.source / "templates")
         for args in (["init", "-q"], ["add", "."], ["-c", "user.name=Test",
                      "-c", "user.email=test@example.org", "commit", "-qm", "fixture"]):

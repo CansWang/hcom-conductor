@@ -44,7 +44,7 @@ class Launcher(unittest.TestCase):
         self.assertEqual(self.cmd("git", "status", "--porcelain"), "?? .gitignore\n")
         feature = self.local / "demo"
         self.assertEqual({p.name for p in feature.iterdir()},
-                         {"PLAN.md", "STATUS.md", "bus", "reviews", "reports"})
+                         {"PLAN.md", "STATUS.md", "bus", "reviews", "reports", "coordination"})
         self.assertIn("Initial request", (feature / "PLAN.md").read_text())
         self.cmd("git", "check-ignore", "-q", feature / "PLAN.md")
 
@@ -123,6 +123,9 @@ class Launcher(unittest.TestCase):
         fake = tools / "hcom"
         fake.write_text("""#!/usr/bin/env python3
 import json, os, sys, time
+if sys.argv[1:] == ['list', '--json'] and not os.path.exists(os.environ['HOME'] + '/members'):
+    print("[]")
+    sys.exit(0)
 with open(os.environ['HOME'] + '/calls', 'a') as stream:
     print(json.dumps([os.getcwd(), os.environ['HCOM_DIR'], sys.argv[1:]]), file=stream)
 time.sleep(45)
@@ -429,7 +432,9 @@ time.sleep(45)
             db.execute("CREATE TABLE events(id INTEGER PRIMARY KEY, type TEXT, data TEXT)")
             for event in range(1, 13):
                 text = f"Review request {event}" if event % 2 else f"Comment {event}\n- edge case ✓"
-                db.execute("INSERT INTO events VALUES (?, 'message', ?)", (event, json.dumps({"text": text})))
+                event_data = {"text": text, "from": "bird" if event % 2 else "owl",
+                              "delivered_to": ["owl" if event % 2 else "bird"], "sender_kind": "instance"}
+                db.execute("INSERT INTO events VALUES (?, 'message', ?)", (event, json.dumps(event_data)))
             db.commit()
         finally:
             db.close()
@@ -1166,6 +1171,55 @@ with open(os.environ"""))
                                   message=dict(usage=dict(input_tokens=pct)))), file=file)
         self.wait_context(lambda: self.agent_state().get("last") == stamp.timestamp())
 
+    def test_context_default_launch(self):
+        self.start_tmux()
+        self.session, _ = self.attach(self.repo)
+        self.path = self.local / "demo/context"
+        self.wait_context(lambda: self.context_state().get("poll"))
+        self.assertEqual(self.context_state()["config"], dict(mode="assist", threshold=65, interval=30))
+        self.assertFalse(self.monitor_free())
+        self.assertIn("Context: assist, prepare at 65%", self.cmd(APP, "demo", "-l"))
+        self.assertEqual(self.attach(self.repo)[0], self.session)
+        calls = self.team_calls(3)
+        self.assertEqual(len(calls), 3)
+        for args in calls:
+            if args:
+                self.assertIn("--context-agent show", " ".join(args))
+        self.cmd(APP, "demo", "--context", "off")
+        self.wait_context(self.monitor_free)
+        self.assertEqual(self.attach(self.repo)[0], self.session)
+        self.assertTrue(self.monitor_free())
+        self.assertIn("Context: off", self.cmd(APP, "demo", "-l"))
+
+    def test_context_legacy_reattach(self):
+        self.start_tmux()
+        self.cmd(APP, "demo", "--init")
+        self.path = self.local / "demo/context"
+        name = runpy.run_path(str(APP))["session_name"](self.repo, "demo")
+        self.cmd("tmux", "new-session", "-d", "-s", name, "-n", "dashboard",
+                 "-e", f"HCOM_DIR={self.local / 'demo/bus'}", "sleep", "60")
+        self.cmd(APP, "demo", "-l")
+        self.assertFalse(self.path.exists())
+        self.assertEqual(self.attach(self.repo)[0], name)
+        self.wait_context(lambda: self.context_state().get("poll"))
+        self.assertEqual(self.context_state()["config"]["mode"], "assist")
+        self.assertFalse(self.monitor_free())
+        self.stop_context()
+
+    def test_context_saved_mode(self):
+        self.start_tmux()
+        self.cmd(APP, "demo", "--init", "--context", "observe", "--prepare-threshold", "71")
+        session, _ = self.attach(self.repo)
+        self.path = self.local / "demo/context"
+        self.wait_context(lambda: self.context_state().get("poll"))
+        self.assertEqual(self.context_state()["config"], dict(mode="observe", threshold=71, interval=30))
+        self.cmd("tmux", "kill-session", "-t", session)
+        self.wait_context(self.monitor_free)
+        self.attach(self.repo)
+        self.assertIn("Context: observe, prepare at 71%", self.cmd(APP, "demo", "-l"))
+        self.assertFalse(self.monitor_free())
+        self.stop_context()
+
     def test_context_live_threshold(self):
         self.context_team("--context", "auto", "--prepare-threshold", "90")
         self.sample_context(78)
@@ -1253,7 +1307,8 @@ with open(os.environ"""))
         self.assertIn('"outdated": true', shown)
         self.assertIn("Test report saved", shown)
         self.cmd(APP, "demo", "--context-agent", "recovered",
-                 stdin=json.dumps(dict(note="New plan requires review", jobs={}, settled=True)))
+                 stdin=json.dumps(dict(note="New plan requires review", jobs={}, settled=True,
+                                      recovery=self.agent_state()["recovery"])))
         self.sample_context(12)
         self.assertEqual(len(self.messages.read_text().splitlines()), 2)
         self.cmd(APP, "demo", "--context", "off")
@@ -1276,3 +1331,100 @@ with open(os.environ"""))
         self.assertEqual(len(launches), 4)
         for args in launches:
             self.assertIn("--context-agent show", " ".join(args))
+
+    def test_coordination_adoption(self):
+        tree, = self.prepare_workers(1)
+        self.cmd(APP, "--install", self.repo)
+        old = self.local / "demo"
+        old.mkdir()
+        (old / "PLAN.md").write_text("Retain existing work")
+        (self.local / "PROTOCOL.md").write_text("Custom")
+        session, _ = self.attach(self.repo, "--context", "off")
+        self.cmd("tmux", "set-environment", "-u", "-t", session, "HCO_COORDINATION")
+        self.cmd(APP, "demo", "--coordination", "managed", fail=True)
+        self.assertIn("Coordination: legacy", self.cmd(APP, "demo", "-l"))
+        self.assertFalse((old / "coordination").exists())
+        self.cmd(APP, "demo", "--worker", "A", tree)
+        self.assertFalse(any("--inbox" in " ".join(a) for a in self.team_calls(4)))
+        self.cmd("tmux", "kill-session", "-t", session)
+        session, _ = self.attach(self.repo, "--coordination", "managed", "--yolo")
+        self.assertIn("Coordination: managed", self.cmd(APP, "demo", "-l"))
+        self.assertEqual(json.loads(self.cmd(APP, "demo", "--inbox", "list"))["pending"], [])
+        self.cmd(APP, "demo", "--coordination", "legacy", fail=True)
+        self.assertEqual((old / "PLAN.md").read_text(), "Retain existing work")
+        self.assertEqual((self.local / "PROTOCOL.md").read_text(), "Custom")
+        self.cmd("tmux", "kill-session", "-t", session)
+        session, _ = self.attach(self.repo)
+        self.assertIn("Coordination: managed", self.cmd(APP, "demo", "-l"))
+        self.cmd("tmux", "kill-session", "-t", session)
+        self.attach(self.repo, "--coordination", "legacy")
+        self.assertIn("Coordination: legacy", self.cmd(APP, "demo", "-l"))
+
+    def test_coordination_worker_assignment(self):
+        tree, = self.prepare_workers(1)
+        session, _ = self.attach(self.repo, "--context", "off")
+        self.assertIn("Coordination: managed", self.cmd(APP, "demo", "-l"))
+        self.cmd(APP, "demo", "--worker", "A", tree)
+        for args in self.team_calls(4):
+            if args:
+                self.assertIn("--inbox", " ".join(args))
+        pending = json.loads(self.cmd(APP, "demo", "--inbox", "list"))["pending"]
+        self.assertEqual(len(pending), 1)
+        self.assertEqual(pending[0]["recipient"], "work-A")
+        self.assertEqual(pending[0]["transport"], "launch")
+        msg = json.loads(self.cmd(APP, "demo", "--inbox", "show", pending[0]["id"]))
+        self.assertEqual(msg["original"]["tree"], str(tree))
+        self.cmd("tmux", "kill-window", "-t", session + ":work-A")
+        self.cmd(APP, "demo", "--worker", "A", tree, fail=True)
+
+    def test_coordination_cli(self):
+        self.context_team("--context", "assist")
+        self.wait_context(lambda: self.context_state().get("poll"))
+        self.cmd(APP, "demo", "--context", "off")
+        self.wait_context(self.monitor_free)
+        review = dict(self.agent, name="review-owl", tag="review", session_id="review", tool="codex",
+                      launch_context=dict(process_id="review", pane_id=self.cmd(
+                          "tmux", "display-message", "-p", "-t", self.session + ":review", "#{pane_id}").strip()))
+        self.members.write_text(json.dumps([self.agent, review]))
+        self.env.update(HCOM_DIR=str(self.local / "demo/bus"), HCOM_PROCESS_ID="process")
+        self.cmd(APP, "other", "--inbox", "list", fail=True)
+        # No simulated send receipt. An unknown outcome must never be sent again.
+        send = (APP, "demo", "--inbox", "send")
+        for _ in range(2):
+            self.cmd(*send, stdin=json.dumps(dict(id="report", to=["review"], text="full text")), fail=True)
+        self.assertEqual(len(self.messages.read_text().splitlines()), 1)
+        self.env.update(HCOM_PROCESS_ID="review")
+        items = json.loads(self.cmd(APP, "demo", "--inbox", "list"))["pending"]
+        self.assertEqual(items[0]["transport"], "uncertain")
+        self.cmd(APP, "demo", "--inbox", "claim", "report", fail=True)
+
+    def test_coordination_two_yolo(self):
+        tree, = self.prepare_workers(1)
+        first, _ = self.attach(self.repo, "--yolo", "--context", "off")
+        other = self.base / "other"
+        self.cmd("git", "init", "-q", other)
+        second, _ = self.attach(other, "--yolo", "--context", "off")
+        self.assertNotEqual(first, second)
+        for repo in (self.repo, other):
+            listing = self.cmd(APP, "demo", "-l", cwd=repo)
+            self.assertIn("Team permissions: YOLO", listing)
+            self.assertIn("Coordination: managed", listing)
+        self.cmd(APP, "demo", "--worker", "A", tree)
+        self.wait_for_worker(tree)
+        mid = json.loads(self.cmd(APP, "demo", "--inbox", "list"))["pending"][0]["id"]
+        self.assertEqual(json.loads(self.cmd(APP, "demo", "--inbox", "list", cwd=other))["pending"], [])
+        self.cmd(APP, "demo", "--inbox", "show", mid, cwd=other, fail=True)
+
+    def test_coordination_legacy_recovery(self):
+        self.context_team("--coordination", "legacy")
+        self.sample_context(74)
+        self.sample_context(75)
+        self.wait_context(self.messages.exists)
+        self.env.update(HCOM_DIR=str(self.local / "demo/bus"), HCOM_PROCESS_ID="process")
+        with self.transcript.open("a") as file:
+            print(json.dumps(dict(type="system", subtype="compact_boundary", sessionId="lead",
+                                  timestamp="boundary")), file=file)
+        self.wait_context(lambda: self.agent_state().get("phase") == "recover")
+        self.cmd(APP, "demo", "--context-agent", "recovered",
+                 stdin=json.dumps(dict(note="Legacy reply without an ID", jobs={}, settled=True)))
+        self.assertEqual(self.agent_state()["status"], "recovery acknowledged")

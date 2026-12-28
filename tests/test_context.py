@@ -126,3 +126,14 @@ class Context(unittest.TestCase):
                 state = ctx.read(path / "state.json")
                 self.assertTrue(any("uncertain" in event[-1] for event in state["events"]))
                 self.assertIn("uncertain", state["agents"]["key"]["status"])
+
+    def test_successive_compactions(self):
+        state = {}
+        entry = dict(name="review", request="prepare")
+        first = ctx.observe(state, entry, ctx.DEFAULTS, (None, None, "A"), 100, True)
+        second = ctx.observe(state, entry, ctx.DEFAULTS, (None, None, "B"), 101, True)
+        self.assertIsNotNone(first)
+        self.assertIsNotNone(second)
+        self.assertNotEqual(first, second)
+        self.assertEqual(entry["recovery"], second)
+        self.assertIsNone(ctx.observe(state, entry, ctx.DEFAULTS, (None, None, "B"), 102, True))

@@ -21,6 +21,10 @@ LAUNCHER = Path(__file__).absolute()
 TEMPLATES = ("PLAN.template.md", "PROTOCOL.md", "README.md")
 DEFAULT_WORKERS = 3
 
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(SOURCE.parent))
+import hco_inbox as inbox
+
 
 def output(*args):
     return sp.check_output(args, text=True).strip()
@@ -165,6 +169,8 @@ def remove_feature(folder, snapshot):
             sys.exit("Run removal from outside the feature folder.")
 
     check(snapshot)
+    if (folder / "coordination").exists():
+        inbox.status(folder, None)
     print(f"Permanently delete {folder} and everything inside it, including plans, reviews, reports and messages?")
     for prompt in ("Press Enter twice to confirm or Ctrl+C to cancel: ",
                    f"Press Enter again to delete {folder} or Ctrl+C to cancel: "):
@@ -901,12 +907,16 @@ def main():
     parser.add_argument("-f", "--final-reviews", type=int, metavar="N",
                         help="required final rounds before completion (default 1)")
     parser.add_argument("--context", choices=("off", "observe", "assist", "auto"),
-                        help="set the feature's context monitor mode at launch or live (default off)")
+                        help="set the feature's context monitor mode at launch or live (default assist)")
     parser.add_argument("--prepare-threshold", type=int, metavar="PERCENT",
                         help="prepare after two fresh samples at or above this percentage (default 65)")
     parser.add_argument("--context-interval", type=int, metavar="SECONDS",
                         help="seconds between samples, 1 to 3600 (default 30)")
+    parser.add_argument("--coordination", choices=("managed", "legacy"),
+                        help="choose coordination on fresh launch only (new features default to managed)")
     mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--inbox", nargs="+", metavar="ACTION",
+                      help="list, show ID, send, retry ID, ack ID, claim ID, complete ID or resolve ID")
     mode.add_argument("--context-agent", choices=("show", "checkpoint", "defer", "ready", "recovered"),
                       help="agent checkpoint channel for the current HCOM session")
     mode.add_argument("--accept-plan", action="store_true", help="accept a blocked plan with outstanding findings")
@@ -942,6 +952,12 @@ def main():
     setting_context = any(v is not None for v in (args.context, args.prepare_threshold, args.context_interval))
     if args.prepare_threshold is not None and not 1 <= args.prepare_threshold <= 100:
         parser.error("--prepare-threshold must be an integer from 1 to 100")
+    if args.coordination and (args.inbox or review_command or args.install or args.list or args.init
+                              or args.view is not None or args.remove or args.projects or args.worker
+                              or args.context_agent):
+        parser.error("--coordination is available only when starting a fresh team")
+    if args.inbox and (args.goal is not None or setting_context or setting_reviews or args.max_workers is not None):
+        parser.error("use --inbox alone with a feature name")
     if args.context_interval is not None and not 1 <= args.context_interval <= 3600:
         parser.error("--context-interval must be an integer from 1 to 3600")
     if setting_context and (review_command or args.install or args.list or args.view is not None
@@ -981,7 +997,7 @@ def main():
     parent = LAUNCHER.parent.resolve()
     linked = LAUNCHER.is_symlink() and (parent / ".git").exists()
     root = repository(parent if linked else Path.cwd())
-    if args.context_agent:
+    if args.context_agent or (args.inbox and os.environ.get("HCOM_PROCESS_ID")):
         # Workers are in separate worktrees. The bus identifies the original checkout.
         channel = Path(os.environ.get("HCOM_DIR", ""))
         if not channel.is_absolute() or channel.parts[-3:] != (".hcom-local", args.project, "bus"):
@@ -996,10 +1012,12 @@ def main():
     session = session_name(root, args.project)
     target = "=" + session
     bus = folder / "bus"
+    if args.inbox:
+        return inbox.command(folder, session, args.inbox, lambda stage: review_revision(folder, stage))
+    viewing = args.list or args.view is not None
+    opening = not (args.init or viewing or args.worker or review_command or args.context_agent)
     context = None
-    if setting_context or args.context_agent or (folder / "context").exists() or (folder / "context").is_symlink():
-        sys.dont_write_bytecode = True
-        sys.path.insert(0, str(SOURCE.parent))
+    if opening or setting_context or args.context_agent or (folder / "context").exists() or (folder / "context").is_symlink():
         import hco_context as context
     if args.context_agent:
         return context.agent_action(folder, session, args.context_agent)
@@ -1027,13 +1045,17 @@ def main():
             if args.check_reviews:
                 return check_reviews(folder, counts, args.check_reviews, explain=True)
             return archive_reviews(folder, counts, new)
-    viewing = args.list or args.view is not None
     if viewing and (args.goal is not None or args.view == ""):
         parser.error("use a project name and view option without a goal")
     if args.worker and (args.goal is not None or not (folder / "PLAN.md").is_file()):
         parser.error("--worker requires an existing project and no new goal")
     active = (not args.init or ((setting_reviews or setting_context) and shutil.which("tmux"))) and sp.run(
         ["tmux", "has-session", "-t", target], stderr=sp.DEVNULL).returncode == 0
+    if args.coordination and (active or feature_state(folder, team_snapshot()) != "stopped"):
+        parser.error("Exit the existing team before selecting coordination")
+    if args.coordination and not sys.stdin.isatty():
+        parser.error("Select coordination in an interactive terminal at fresh launch")
+    managed = active and inbox.live(target)
     if active and setting_reviews:
         current, configured = review_counts(folder)
         if (not configured or args.plan_reviews not in (None, current["plan"])
@@ -1059,14 +1081,22 @@ def main():
         if not ignored(root, folder / "PLAN.md"):
             sys.exit("Refusing to create an unignored plan")
         with directory_lock(local):
+            new = not folder.exists()
             initialize(local, folder, args.goal)
+            if not active and (new or opening):
+                with directory_lock(folder):
+                    if args.coordination and feature_state(folder, team_snapshot()) != "stopped":
+                        parser.error("Team changed while selecting coordination")
+                    managed = inbox.configure(folder, args.coordination, new)
         with directory_lock(folder):
             counts, configured = review_counts(folder, args.plan_reviews, args.final_reviews)
             if not args.worker and not (folder / "reviews/README.md").exists():
                 archive_reviews(folder, counts, quiet=True)
             if args.max_workers is not None:
                 worker_limit(folder, args.max_workers)
-        if setting_context:
+        # Opening a new or pre-monitor feature adopts the default. Never turn a
+        # plain reattach into a settings-only command or overwrite a saved mode.
+        if setting_context or (opening and not (folder / "context/settings.json").exists()):
             context.configure(folder, args.context, args.prepare_threshold, args.context_interval)
         print(folder, flush=True)
         if active and context:
@@ -1083,6 +1113,10 @@ def main():
         if args.list:
             print("Team permissions:", "YOLO" if yolo else "default")
             print(worker_usage(folder, session)[2])
+            if managed:
+                inbox.status(folder, session)
+            else:
+                print("Coordination: legacy")
             if context:
                 context.display(folder, session)
             counts, configured = review_counts(folder)
@@ -1106,6 +1140,8 @@ def main():
               "Permission settings do not expand task scope or grant required user approvals. ")
     if context and context.settings(context.private_dir(folder))["mode"] in ("assist", "auto"):
         common += context.guidance(command)
+    if managed:
+        common += inbox.guidance(command)
     hcom = shutil.which("hcom")
     claude_args = ["--dangerously-skip-permissions"] if yolo else []
     # Prevent HCOM from injecting a network override. Codex does not enforce
@@ -1157,8 +1193,13 @@ def main():
                 sys.exit("Team changed during worker launch. Check the session and retry.")
             if revision != review_revision(folder, "plan"):
                 sys.exit("Plan changed during launch. Recheck the assignment.")
+            if managed:
+                mid = inbox.assignment(folder, session, name, tree, revision, prompt)
+                prompt += f" Claim launch assignment {mid} before starting and complete it after durable delivery."
             pane = window(name, tree, "claude", "--run-here", "--tag", "work",
                           *claude_args, "--hcom-prompt", prompt)
+            if managed:
+                inbox.bind_worker(folder, mid, pane)
             sp.run(["tmux", "set-option", "-p", "-t", pane, "@hco_task", task], check=True)
         return
 
@@ -1192,8 +1233,11 @@ def main():
         with directory_lock(folder):
             if not saved_feature(folder):
                 sys.exit("Feature removed during launch.")
+            if managed != inbox.configure(folder, None):
+                sys.exit("Coordination changed during startup. Retry.")
             sp.run(["tmux", "new-session", "-d", "-s", session, "-n", "dashboard", "-c", root,
                     "-e", f"HCOM_DIR={bus}", "-e", "HCOM_AUTO_TRUST_WORKSPACE=0",
+                    "-e", "HCO_COORDINATION=" + (inbox.VERSION if managed else "legacy"),
                     "-e", "HCO_PERMISSION_MODE=" + ("yolo" if yolo else "default"),
                     "-e", f"PATH={os.environ['PATH']}", shlex.quote(hcom)], check=True)
         if yolo:
@@ -1212,5 +1256,5 @@ def main():
 if __name__ == "__main__":
     try:
         main()
-    except (OSError, sp.SubprocessError, ValueError, argparse.ArgumentTypeError) as error:
+    except (OSError, sp.SubprocessError, ValueError, argparse.ArgumentTypeError, sqlite3.Error, KeyError) as error:
         sys.exit(str(error))

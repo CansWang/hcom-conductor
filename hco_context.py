@@ -1,4 +1,4 @@
-"""Opt-in, feature-local context observation and cooperative checkpoint requests."""
+"""Feature-local context observation and cooperative checkpoint requests."""
 from contextlib import contextmanager
 from datetime import datetime
 import fcntl
@@ -8,12 +8,13 @@ import os
 from pathlib import Path
 import re
 import secrets
+import sqlite3
 import subprocess as sp
 import sys
 import tempfile
 import time
 
-DEFAULTS = {"mode": "off", "threshold": 65, "interval": 30}
+DEFAULTS = {"mode": "assist", "threshold": 65, "interval": 30}
 MODES = ("off", "observe", "assist", "auto")
 ACTIONS = ("show", "checkpoint", "defer", "ready", "recovered")
 # HCOM 0.7.32 does not own an atomic check-and-compact operation for either
@@ -197,7 +198,7 @@ def display(folder, session):
         print(f"  {agent['role']} {agent['name']}  {value}{warning}  {agent['status']}")
 
 
-def members(session):
+def members(session, *, starting=False):
     """Match process-bound local agents to this team's live tmux panes."""
     panes = {}
     fmt = "#{pane_id}|#{pane_dead}|#{window_name}|#{@hco_task}"
@@ -216,9 +217,9 @@ def members(session):
                 or a.get("tool") != ("codex" if tag == "review" else "claude")
                 or not re.fullmatch(re.escape(tag) + r"-[a-zA-Z0-9_]+", name)
                 or not a.get("process_bound") or not ctx.get("process_id")
-                or not a.get("session_id") or a.get("parent_name") or a.get("headless")):
+                or (not a.get("session_id") and not starting) or a.get("parent_name") or a.get("headless")):
             continue
-        identity = [name, a["session_id"], ctx["process_id"], ctx["pane_id"], role, a.get("created_at")]
+        identity = [name, a.get("session_id"), ctx["process_id"], ctx["pane_id"], role, a.get("created_at")]
         key = hashlib.sha256(json.dumps(identity).encode()).hexdigest()
         result[key] = dict(a, role=role)
     return result
@@ -311,7 +312,7 @@ def mark(state, entry, status, now):
 
 
 def clear_request(entry):
-    for key in ("request", "phase", "until", "cursor", "plan", "high", "low", "recovery", "delivery"):
+    for key in ("request", "phase", "until", "cursor", "plan", "high", "low", "recovery", "delivery", "needs_notice"):
         entry.pop(key, None)
 
 
@@ -329,7 +330,7 @@ def observe(state, entry, config, sample, now, active):
         mark(state, entry, "observing", now)
     if compact and entry.get("compact") != compact:
         entry["compact"] = compact
-        if config["mode"] != "observe" and (entry.get("last") or entry.get("request")):
+        if config["mode"] != "observe" and (entry.get("last") or entry.get("request") or entry.get("phase") == "recover"):
             clear_request(entry)
             entry["phase"] = "recover"
     if entry.get("phase") == "recover":
@@ -385,6 +386,13 @@ def guidance(command):
             "and unread messages with the note. Resume only authorized work. ")
 
 
+def managed_inbox(folder, session):
+    if not (folder / "coordination").exists():
+        return None
+    import hco_inbox
+    return hco_inbox if hco_inbox.live("=" + session) else None
+
+
 def agent_action(folder, session, action):
     """A scoped local control channel. HCOM external senders have no agent inbox."""
     process = os.environ.get("HCOM_PROCESS_ID")
@@ -400,6 +408,7 @@ def agent_action(folder, session, action):
         if not isinstance(data, dict):
             raise ValueError("Expected a JSON object on stdin")
     team = session_key(folder, session)
+    inbox = managed_inbox(folder, session)
     agents = members(session)
     matches = [k for k, a in agents.items() if a["launch_context"]["process_id"] == process]
     if len(matches) != 1:
@@ -416,8 +425,18 @@ def agent_action(folder, session, action):
             raise ValueError("Wait for this session to be sampled")
         file = path / (key + ".json")
         note = read(file)
+        extra = {}
+        if inbox:
+            with inbox.database(folder) as db:
+                roster = {a["role"]: (k, a) for k, a in agents.items()}
+                inbox.register(db, team, roster)
+                inbox.import_events(folder, db, roster)
+                extra = dict(recovery=entry.get("recovery"), pending=inbox.pending(db, key),
+                             history_gap=inbox.get(db, "gap"))
+                if action in ("ready", "recovered") and extra["history_gap"]:
+                    raise ValueError("Reconcile HCOM history before handoff")
         if action == "show":
-            print(json.dumps(dict(request=entry.get("request"), phase=entry.get("phase"),
+            print(json.dumps(dict(**extra, request=entry.get("request"), phase=entry.get("phase"),
                                   checkpoint=note, current_plan=revision,
                                   outdated=bool(note and note.get("plan") != revision)), indent=2))
             print('Use --context-agent checkpoint|defer|ready|recovered with JSON on stdin. '
@@ -425,6 +444,9 @@ def agent_action(folder, session, action):
                   '"jobs" mapping each owned job to running, finished, analyzed or recorded, '
                   'and "request" for defer/ready. Ready/recovered also require "settled":true '
                   'after verifying analysis, reviews, jobs, user input and pending messages.')
+            if inbox:
+                print('Echo "recovery" on recovered. Check --inbox list before new work. '
+                      'Record command, cwd, output, exit and interpretation in the note for each job.')
             return
         if action in ("defer", "ready") and (
                 not entry.get("request") or data.get("request") != entry["request"]
@@ -432,6 +454,9 @@ def agent_action(folder, session, action):
             raise ValueError("Missing, stale or already acknowledged request")
         if action == "recovered" and entry.get("phase") != "recover":
             raise ValueError("No recovery pending")
+        if inbox and action == "recovered" and (
+                not entry.get("recovery") or data.get("recovery") != entry["recovery"]):
+            raise ValueError("Missing or stale recovery ID. Run --context-agent show")
         jobs = data.get("jobs")
         if (not isinstance(jobs, dict) or any(not k or v not in ("running", "finished", "analyzed", "recorded")
                                               for k, v in jobs.items())
@@ -444,7 +469,14 @@ def agent_action(folder, session, action):
                 data.get("settled") is not True or any(v != "recorded" for v in jobs.values())):
             raise ValueError("Wait for every job, analysis and evidence before acknowledging")
         now = time.time()
-        write(file, dict(plan=revision, time=now, jobs=jobs, note=data["note"]))
+        checkpoint = dict(plan=revision, time=now, jobs=jobs, note=data["note"])
+        if inbox:
+            checkpoint.update(team=team, role=agents[key]["role"], session=key,
+                              request=entry.get("request"), recovery=entry.get("recovery"))
+            with inbox.database(folder) as db:
+                checkpoint["position"] = db.execute("SELECT max(seq) FROM messages").fetchone()[0]
+                db.execute("INSERT INTO checkpoints VALUES (?,?,?)", (key, now, json.dumps(checkpoint)))
+        write(file, checkpoint)
         if action == "defer":
             entry.pop("delivery", None)
             entry["phase"] = "deferred"
@@ -460,6 +492,10 @@ def agent_action(folder, session, action):
             expire(state, entry, "new checkpoint, readiness expired", now)
         write(path / "state.json", state)
         print("Context checkpoint saved. No compaction command issued.")
+        if inbox and action in ("ready", "recovered"):
+            with inbox.database(folder, readonly=True) as db:
+                resume = inbox.outstanding(db, key, False)
+            print("Assist only. Verify and resume eligible work via --inbox list.", json.dumps(resume))
 
 
 def idle_cursor(agent):
@@ -491,12 +527,19 @@ def notify(folder, agent, request, recovery):
         "--thread", "context-" + request, "--no-wake", "--", text)
 
 
-ERRORS = (OSError, sp.SubprocessError, ValueError, KeyError, TypeError, IndexError, AttributeError, OverflowError)
+ERRORS = (OSError, sqlite3.Error, sp.SubprocessError, ValueError, KeyError, TypeError, IndexError, AttributeError, OverflowError)
 
 
-def poll(folder, session, team, config):
+def poll(folder, session, team, config, inbox=None):
     path = private_dir(folder)
     agents = members(session)
+    if inbox:
+        roster = {a["role"]: (k, a) for k, a in agents.items()}
+        if len(roster) != len(agents):
+            raise ValueError("Ambiguous role")
+        with inbox.database(folder) as db:
+            inbox.register(db, team, roster)
+            inbox.import_events(folder, db, roster)
     revision = plan_id(folder)
     previous = read(path / "state.json")
     measured = {}
@@ -542,6 +585,14 @@ def poll(folder, session, team, config):
                 mark(state, entry, "plan changed, waiting for fresh samples", now)
             sample, cursor = measured[key]
             request = observe(state, entry, config, sample, now, agent.get("status") == "active")
+            if inbox and entry.get("phase") == "recover" and not entry.get("recovery"):
+                entry["recovery"] = secrets.token_hex(12)
+                entry["needs_notice"] = True
+            if inbox and entry.pop("needs_notice", False) and not request and entry.get("phase") == "recover":
+                if agent.get("status") == "active":
+                    request = entry["recovery"]
+                else:
+                    entry["needs_notice"] = True
             if request:
                 entry["plan"] = revision
                 sends.append((key, request, entry.get("phase") == "recover"))
@@ -578,6 +629,8 @@ def poll(folder, session, team, config):
                     entry["delivery"] = "delivery uncertain, check agent status"
                     mark(state, entry, entry["delivery"], time.time())
                 write(path / "state.json", state)
+    if inbox:
+        inbox.sweep(folder, session, team, roster)
 
 
 def monitor(folder, session, team, fd):
@@ -585,6 +638,7 @@ def monitor(folder, session, team, fd):
     os.fstat(fd)
     path = private_dir(folder)
     original = path.stat()
+    inbox = managed_inbox(folder, session)
     last_config, due = None, 0
     while path.exists() and not path.is_symlink() and os.path.samestat(original, path.stat()):
         try:
@@ -595,7 +649,7 @@ def monitor(folder, session, team, fd):
             return
         if config != last_config or time.monotonic() >= due:
             try:
-                poll(folder, session, team, config)
+                poll(folder, session, team, config, inbox)
             except ERRORS as error:
                 with locked(path):
                     state = read(path / "state.json")
@@ -607,4 +661,5 @@ def monitor(folder, session, team, fd):
 
 
 if __name__ == "__main__":
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
     monitor(Path(sys.argv[1]), sys.argv[2], sys.argv[3], int(sys.argv[4]))
