@@ -560,7 +560,7 @@ If either limit is full, `--worker` exits with an explanation. The lead tracks p
 hco demo -p 2 -f 3 -j 2
 ```
 
-Use `-p` (`--plan-reviews`) and `-f` (`--final-reviews`) independently. Each defaults to one and accepts positive integers. Either flag turns on recorded checks for both stages. Outside a [profile launch](#launch-profiles), settings persist per feature under `.hcom-local/demo/reviews/required.json`. Omitted settings keep their saved values. Exit the team before changing them. Use `--init` to save settings without starting agents. A checkout can set a limit per stage in `.hcom-local/.review-limit`. You can grant extra rounds for either stage of one feature without changing this file.
+Use `-p` (`--plan-reviews`) and `-f` (`--final-reviews`) independently. Each defaults to one and accepts positive integers. The default counts also require recorded checks. Outside a [profile launch](#launch-profiles), settings persist per feature under `.hcom-local/demo/reviews/required.json`. Omitted settings keep their saved values. Exit the team before changing them. Use `--init` to save settings without starting agents. A checkout can set a limit per stage in `.hcom-local/.review-limit`. You can grant extra rounds for either stage of one feature without changing this file.
 
 Each round includes the lead's assessment and one linked reply from Codex or the whole panel. Three panel members still count as one round. Both `CHANGES` and `APPROVED` count as completed rounds. Early approval still requires the remaining rounds.
 
@@ -574,7 +574,17 @@ hco demo --check-reviews final    # includes the plan check
 
 The lead runs the checks before and after each review. A check prints the current revision and exits with a nonzero status while blocked. The planning revision identifies PLAN.md. The final revision also covers the Git index, tracked changes and non-ignored untracked files. Ignored artifacts and changes inside submodules need separate evidence. A new planning round resets final progress.
 
-The launcher checks saved verdicts before starting a worker when using a panel, when you set either review count or when a record exists. The lead must check the final result before reporting completion.
+Every worker launch requires a passing plan check, including the first worker on a default team. The lead and worker checkouts must both contain the approved or explicitly accepted commit in their Git history. Both can advance through normal integration. Final approval and final acceptance require the reviewed snapshot and the exact starting commit. Even an empty commit changes that final target. The lead must check the final result before reporting completion.
+
+```text
+lead requests review -> reviewer replies to that event -> HCO verifies both messages
+                                                             |
+current PLAN.md + authorized base in both histories <----------+
+                    |
+              dispatch worker
+```
+
+When reconnecting or running `-l`, a missing, dead or ambiguous reviewer pane triggers a warning. Inspect the team before continuing. Reconnecting preserves existing windows and never appoints a replacement reviewer.
 
 ## Resolve a blocked plan
 
@@ -715,7 +725,18 @@ Run `hco demo --reviews` to refresh the index, restore missing round pages and p
 
 Each page shows the original request, Codex comments or the confirmed panel critique, the Claude lead's independent assessment, its response to each finding, resolutions and open issues, both verdicts, the reviewed revision and the two HCOM message numbers. Later rounds document follow-up fixes. The records stay in this checkout's Git-ignored feature directory.
 
-On single-Codex teams the lead runs `hco demo --record-review` after each exchange. It accepts one JSON object on standard input with `stage` (`plan` or `final`), `revision`, integer HCOM message event IDs `request` and `reply`, verdicts `lead` and `codex` (each `APPROVED` or `CHANGES`), and nonempty text fields `assessment`, `response` and `resolution`. HCO copies both messages from this feature's HCOM database and refuses missing messages. It trusts the lead to cite the correct exchange and report accurate verdicts. Recording depends on the lead running the command.
+On single-Codex teams the lead runs `hco demo --record-review` after each exchange. It accepts one JSON object on standard input with `stage` (`plan` or `final`), `revision`, integer HCOM message event IDs `request` and `reply`, verdicts `lead` and `codex` (each `APPROVED` or `CHANGES`), and nonempty text fields `assessment`, `response` and `resolution`. The active lead must record the exchange while the target and team are still current. HCO checks both HCOM events against the assigned lead and Codex session, their recipients, the reply link, the live snapshot and the structured verdict. Managed teams must also have matching inbox receipts. A conflicting verdict or stale target fails before a round is spent.
+
+For a single reviewer, put one exact line **after** the full explanation in each message. Substitute the stage, full revision from `--check-reviews`, full commit from `git rev-parse HEAD` and the actual verdict.
+
+```text
+Lead request      HCO-REVIEW STAGE REVISION BASE
+Codex reply       HCO-VERDICT STAGE REVISION BASE VERDICT
+```
+
+Use only the text beginning with `HCO-`. See the [agent protocol](templates/PROTOCOL.md#carry-out-the-review) for the managed fields and legacy reply link. Existing sessions retain their old startup instructions. Share the new format with both peers before the next exchange and reconcile any customized local protocol.
+
+**Older records.** HCO preserves earlier exchanges and identifies unverifiable ones in the rebuilt index and stage checks. They still occupy their historical round slots, but cannot supply ordinary approval. Obtain fresh verified rounds, extending the affected stage if necessary. Existing explicit acceptance stays distinct and bound to its own revision and base. A new final acceptance requires a verified final base. These checks assume trustworthy local storage and agent identities. They cannot protect against someone rewriting the underlying database or review files.
 
 On panel teams, HCO derives the panel verdict from the saved results and checks the managed request, reply, revision, seat identities and confirmations. `--reviews` can rebuild a missing `reviews/panel/<stage>/<request-event>/CRITIQUE.md` from the archive. The [design notes](docs/review-panel-plan.md) describe the trade-offs and planned live evaluation.
 

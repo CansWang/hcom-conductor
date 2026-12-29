@@ -1,6 +1,6 @@
 # HCO coordination reliability plan
 
-**TL;DR** Save every handoff before attempting delivery. Show who owes the next step, protect active work and recover only the unfinished step. Start with the two places where a crash can leave a review stuck. The reliability branch implements the first three stages. Stricter dispatch gates and reviewer replacement remain proposed. See the [offline comparison](../benchmarks/continuity/README.md#handoff-failure-drill).
+**TL;DR** Save every handoff before attempting delivery. Show who owes the next step, protect active work and recover only the unfinished step. Start with the two places where a crash can leave a review stuck. The reliability branch implements the first four stages through review authorization. Operator-controlled reviewer replacement remains proposed. See the [offline comparison](../benchmarks/continuity/README.md#handoff-failure-drill).
 
 HCO is the conductor. HCOM carries messages between agents. A wake notice asks an agent to inspect saved work. A receipt links a message to a recorded HCOM event. Neither proves that the work is finished.
 
@@ -76,7 +76,13 @@ The [monitor lifecycle](../hco_context.py) and [launcher](../hcom-project) now s
 
 **TL;DR** Recovery must never create approval. Deliver these checks before enabling reviewer replacement.
 
-Address the [earlier findings](weaknesses.md) in [worker dispatch, review recording and reattachment](../hcom-project). Require a valid plan gate even before the first recorded review. Verify the worker checkout descends from the reviewed base for ordinary approvals and explicit acceptance. For single reviewers, verify sender, recipient, linked request, stage, revision and structured verdict before archiving. Retain existing panel checks and distinct human acceptance. Flag unverifiable historical records for reconciliation without rewriting them.
+Stage 4 addresses [W1–W3](weaknesses.md) in the [launcher](../hcom-project). Every worker needs a valid plan gate. Both checkouts must descend from the authorized base. Final reviews also bind the exact commit. The active lead records [linked single-review messages](../README.md#read-the-review-history) only after HCO checks their identities, directed recipients, event linkage, current revision, base and verdict. Managed exchanges also require matching routed receipts. Archived messages retain the evidence needed to replay the gate after bus cleanup. Older unverified exchanges stay visible and cannot supply ordinary approval. Explicit user decisions remain separate.
+
+The [launcher tests](../tests/test_launcher.py) exercise default dispatch, unrelated histories, stale and contradictory messages, historical reconciliation and degraded reattachment. The [managed test](../tests/test_panel.py) changes the reviewer identity before recording each stage. Reattachment warns about missing or ambiguous review panes and leaves the team in place.
+
+## 5. Replace a reviewer safely (planned)
+
+**TL;DR** Keep replacement separate from recovery and require the operator to confirm the affected seat.
 
 For a missing reviewer, offer operator-confirmed replacement of just that seat. Recheck jobs, ownership, client preflight and permissions. Preserve evidence, retire the previous identity and reject late replies. For an open round, supersede the incomplete attempt and request fresh independent verification without charging a completed round. Never inherit another seat's confirmation. Escalate ambiguous deliveries or a missing chair with a sealed verdict before replacement.
 

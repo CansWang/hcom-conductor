@@ -576,6 +576,43 @@ def approved(rounds, required):
     return len(rounds) >= required and rounds[-1]["lead"] == verdict(rounds[-1]) == "APPROVED"
 
 
+SINGLE_RULES = (
+    "Single Codex review: end the lead's request with the exact line HCO-REVIEW STAGE REVISION BASE "
+    "and the reviewer's linked reply with HCO-VERDICT STAGE REVISION BASE VERDICT. "
+    "Replace STAGE with plan or final, REVISION with the full current stage hash, BASE with git rev-parse HEAD "
+    "and VERDICT with APPROVED or CHANGES. Put the full explanation before the line. "
+    "Use kind review and matching stage, revision, base and integer reply_to on the verdict in managed mode. "
+    "In legacy mode send directly to the assigned peer and use --reply-to on the verdict. "
+)
+
+
+def reviewed_base(row):
+    return row.get("panel", row.get("single", {})).get("base")
+
+
+def validate_single(row):
+    """Replay the archived binding without requiring a running team or the original bus."""
+    proof = row["single"]
+    if (not isinstance(proof, dict) or proof["version"] != 1
+            or not re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", proof["base"])
+            or not re.fullmatch(r"lead-[a-zA-Z0-9_]+", proof["lead"])
+            or not re.fullmatch(r"review-[a-zA-Z0-9_]+", proof["review"])
+            or inbox.short_name(proof["lead"]) == inbox.short_name(proof["review"])
+            or proof["request"] != row["request"] or proof["reply"] != row["reply"]
+            or proof["reply_to"] != row["request"]):
+        raise ValueError("Invalid single-review binding")
+    target = f"{row['stage']} {row['revision']} {proof['base']}"
+    for key, expected in (("request_text", f"HCO-REVIEW {target}"),
+                          ("comments", f"HCO-VERDICT {target} {row['codex']}")):
+        text = row[key]
+        if not isinstance(text, str):
+            raise ValueError("Missing review text")
+        body, _, footer = text.rstrip().rpartition("\n")
+        if (not body.strip() or footer != expected
+                or re.search(r"(?m)^\s*HCO-(REVIEW|VERDICT)\b", body)):
+            raise ValueError(f"Invalid {key}. Expected one matching review footer. " + SINGLE_RULES)
+
+
 class ReviewState:
     """Replay human decisions between exchanges without changing the review evidence."""
 
@@ -600,10 +637,13 @@ class ReviewState:
                 request, reply = row["request"], row["reply"]
                 if "panel" in row:
                     record = row["panel"]
-                    if (panel.verified(record) != verdict(row) or "codex" in row
+                    if (panel.verified(record) != verdict(row) or "codex" in row or "single" in row
+                            or not re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", record["base"])
                             or any(record[k] != row[k] for k in ("stage", "revision", "request"))
                             or row["comments"] != record["report"]):
                         raise ValueError
+                elif "single" in row:
+                    validate_single(row)
                 if not (stage in self.rows and type(request) is int and type(reply) is int
                         and previous < request < reply
                         and row["lead"] in ("APPROVED", "CHANGES")
@@ -664,22 +704,27 @@ class ReviewState:
         rounds = self.rows[stage]
         if len(rounds) < self.required[stage]:
             return "BLOCKED"
-        if approved(rounds, self.required[stage]) and rounds[-1]["revision"] == revision:
-            return "APPROVED"
         acceptance = self.accepted[stage]
-        if not acceptance or acceptance["revision"] != revision:
+        if acceptance and acceptance["revision"] == revision:
+            base, outcome = acceptance["base"], "USER_ACCEPTED"
+        elif (approved(rounds, self.required[stage]) and rounds[-1]["revision"] == revision
+              and sum(bool(reviewed_base(r)) for r in rounds) >= self.required[stage]):
+            base, outcome = reviewed_base(rounds[-1]), "APPROVED"
+        else:
+            return "BLOCKED"
+        if not base:
             return "BLOCKED"
         root = folder.parent.parent
         if stage == "final":
-            if output("git", "-C", root, "rev-parse", "--verify", "HEAD^{commit}") != acceptance["base"]:
+            if output("git", "-C", root, "rev-parse", "--verify", "HEAD^{commit}") != base:
                 return "BLOCKED"
         else:
-            # Normal integration can advance HEAD beyond the accepted planning base.
+            # Both checkouts may advance, but must retain the authorized starting commit.
             for repo in (root, tree):
                 if repo and sp.run(["git", "-C", repo, "merge-base", "--is-ancestor",
-                                    acceptance["base"], "HEAD"]).returncode:
+                                    base, "HEAD"]).returncode:
                     return "BLOCKED"
-        return "USER_ACCEPTED"
+        return outcome
 
 
 def phase_target(folder, state):
@@ -733,6 +778,8 @@ def decide_review(folder, stage, extra):
         if stage == "final" and not extra and rounds[-1]["revision"] != revision:
             sys.exit("The implementation changed since review. Have the current revision reviewed first.")
         base = output("git", "-C", folder.parent.parent, "rev-parse", "--verify", "HEAD^{commit}")
+        if not extra and stage == "final" and reviewed_base(rounds[-1]) != base:
+            sys.exit("Unverified or changed final base. Have the current implementation reviewed first.")
         return revision, base, history, state.decisions, counts, state.limits[stage], rounds
 
     with directory_lock(folder):
@@ -866,6 +913,8 @@ def show_review(folder, state, stage, revision, status):
         reason = "Both reviewers approved this version."
     elif state.accepted[stage]:
         reason = "The saved acceptance no longer covers this revision or its starting commit."
+    elif approved(rounds, 1) and len(rounds) >= state.required[stage]:
+        reason = "Review evidence or checkout history does not match. Reconcile before proceeding."
     elif approved(rounds, 1):
         reason = "Both approved this version, but more required rounds remain."
     else:
@@ -904,7 +953,8 @@ def show_review(folder, state, stage, revision, status):
     print(f"Review history: {folder / 'reviews/README.md'}")
     if len(rounds) >= state.limits[stage]:
         print("No rounds remain. Lead: explain each blocker with a concrete example and a drawing, then recommend a choice.")
-        if not (stage == "final" and stale):
+        if stage != "final" or (not stale and reviewed_base(last) == output(
+                "git", "-C", folder.parent.parent, "rev-parse", "--verify", "HEAD^{commit}")):
             print(f"  Accept  ->  proceed with the risks for this {label.lower()}.")
         print("  Extend  ->  allow fixes and another review.\n  Pause   ->  wait and keep all evidence.")
 
@@ -916,6 +966,10 @@ def check_reviews(folder, counts, through, tree=None, *, explain=False):
         rounds = state.rows[stage]
         last = rounds[-1] if rounds else None
         print(f"{stage}: {len(rounds)}/{counts[stage]} required rounds, current revision {revision}", flush=True)
+        unverified = [str(i) for i, r in enumerate(rounds, 1) if not reviewed_base(r)]
+        if unverified:
+            print("Unverified historical rounds:", ", ".join(unverified),
+                  "— preserved for reconciliation. Obtain fresh reviews for approval.")
         status = state.status(folder, stage, revision, tree)
         label = "Planning" if stage == "plan" else "Final"
         print(f"{stage.title()} {status}. {label} ceiling: {state.limits[stage]}.", flush=True)
@@ -930,8 +984,9 @@ def check_reviews(folder, counts, through, tree=None, *, explain=False):
                 return status
             continue
         if len(rounds) >= state.limits[stage]:
-            if stage == "final" and last["revision"] != revision:
-                sys.exit("Blocked: implementation changed. Ask the user to --extend-review final N or pause.")
+            if stage == "final" and (last["revision"] != revision or reviewed_base(last) != output(
+                    "git", "-C", folder.parent.parent, "rev-parse", "--verify", "HEAD^{commit}")):
+                sys.exit("Blocked: implementation changed or unverified. Ask the user to --extend-review final N or pause.")
             sys.exit(f"Blocked: {stage} limit reached. Ask the user to --accept-{stage}, "
                      f"--extend-review {stage} N or pause.")
         if state.accepted[stage]:
@@ -940,10 +995,63 @@ def check_reviews(folder, counts, through, tree=None, *, explain=False):
             sys.exit(f"Blocked: {stage} needs a review of the current revision.")
         if not approved(rounds, 1):
             sys.exit(f"Blocked: {stage} has outstanding changes.")
+        if len(rounds) >= counts[stage]:
+            sys.exit("Blocked: unverified evidence or checkout outside the reviewed history. Recheck the base.")
         sys.exit(f"Blocked: more {stage} rounds required despite early approval.")
 
 
 STAGES = {"plan": "planning", "final": "final"}
+
+
+def verify_single_exchange(folder, row, messages):
+    root = folder.parent.parent
+    session = session_name(root, folder.name)
+    if os.environ.get("HCOM_DIR") != str(folder / "bus"):
+        raise ValueError("Record from this feature's lead session")
+    team = ctx.session_key(folder, session)
+    agents = inbox.roster(session)
+    if (panel.live(session)["names"] != ["codex"] or inbox.actor(agents) != "lead"
+            or "review" not in agents):
+        raise ValueError("Expected the active lead and assigned Codex reviewer")
+    lead, review = (agents[r][1]["name"] for r in ("lead", "review"))
+    base = output("git", "-C", root, "rev-parse", "--verify", "HEAD^{commit}")
+    if row["revision"] != review_revision(folder, row["stage"]):
+        raise ValueError("The reviewed revision changed. Request a fresh review.")
+    managed = inbox.live("=" + session)
+    started = max(int(team.rsplit(":", 1)[1]),
+                  *(float(agents[role][1].get("created_at") or 0) for role in ("lead", "review")))
+    for event, msg, sender, recipient, link in (
+            (row["request"], messages[0], "lead", "review", None),
+            (row["reply"], messages[1], "review", "lead", row["request"])):
+        author = inbox.short_name(agents[sender][1]["name"])
+        target = inbox.short_name(agents[recipient][1]["name"])
+        if (msg["_instance"] != author or msg["_timestamp"] < started
+                or msg.get("sender_kind") != "instance" or msg.get("from") != author
+                or msg.get("delivered_to") != [target] or msg.get("reply_to_local") != link
+                or (link is not None and type(msg["reply_to_local"]) is not int)
+                or ("reply_to" in msg and (link is None or str(msg["reply_to"]) != str(link)))):
+            raise ValueError(f"Wrong sender, recipient or reply link at event {event}")
+    if managed:
+        with inbox.database(folder, readonly=True) as db:
+            if inbox.get(db, "gap"):
+                raise ValueError("Reconcile the managed inbox gap before recording")
+            request = panel.route(db, agents, row["request"], "lead", "review")
+            reply = panel.route(db, agents, row["reply"], "review", "lead")
+            for body, msg, link in ((request, messages[0], None), (reply, messages[1], row["request"])):
+                if (body.get("text") != msg["text"] or body.get("reply_to") != link
+                        or body.get("stage") != row["stage"] or body.get("revision") != row["revision"]
+                        or body.get("base") != base):
+                    raise ValueError("Review does not match the managed exchange")
+            if reply.get("verdict", row["codex"]) != row["codex"]:
+                raise ValueError("Codex verdict conflicts with the managed receipt")
+    latest = inbox.roster(session)
+    if (ctx.session_key(folder, session) != team or inbox.live("=" + session) != managed
+            or any(role not in latest or latest[role][0] != agents[role][0] for role in ("lead", "review"))):
+        raise ValueError("Review team changed during verification")
+    proof = dict(version=1, base=base, lead=lead, review=review, request=row["request"],
+                 reply=row["reply"], reply_to=messages[1]["reply_to_local"])
+    validate_single(dict(row, single=proof, request_text=messages[0]["text"], comments=messages[1]["text"]))
+    return proof
 
 
 def exchange(folder, row):
@@ -954,19 +1062,27 @@ def exchange(folder, row):
     try:
         conn = sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)
         try:
+            columns = "id, data" if "panel" in row else "id, data, instance, timestamp"
             messages = conn.execute(
-                "SELECT id, data FROM events WHERE type='message' AND id IN (?,?) ORDER BY id",
+                f"SELECT {columns} FROM events WHERE type='message' AND id IN (?,?) ORDER BY id",
                 (row["request"], row["reply"])).fetchall()
         finally:
             conn.close()
         result = {}
+        events = []
         if len(messages) != 2:
             raise ValueError("expected two message events")
-        for key, (event, data) in zip(("request_text", "comments"), messages):
-            text = json.loads(data)["text"]
+        for key, (event, data, *origin) in zip(("request_text", "comments"), messages):
+            events.append(json.loads(data))
+            if origin:
+                events[-1]["_instance"] = origin[0]
+                events[-1]["_timestamp"] = datetime.fromisoformat(origin[1]).timestamp()
+            text = events[-1]["text"]
             if not isinstance(text, str) or not text.strip():
                 raise ValueError(f"missing text in event {event}")
             result[key] = text
+        if "panel" not in row:
+            result["single"] = verify_single_exchange(folder, row, events)
         return result
     except (sqlite3.Error, OverflowError, ValueError, KeyError, TypeError) as error:
         sys.exit(f"Cannot read the cited HCOM messages from {db}: {error}")
@@ -1066,6 +1182,8 @@ def archive_reviews(folder, counts, new=None, *, quiet=False):
                 panel.publish(folder, row["panel"])
             path = dest / f"round-{number:02d}.md"
             old = " (superseded)" if number <= len(rows) - len(current[stage]) else ""
+            if not reviewed_base(row):
+                old += " (unverified historical exchange)"
             lines.append(f"| [{number:02d}]({directory}/{path.name}){old} | `{row['revision'][:12]}` "
                          f"| {row['lead']} | {verdict(row)} |")
             if path.is_symlink() or (path.exists() and (not path.is_file() or row is new)):
@@ -1075,6 +1193,9 @@ def archive_reviews(folder, counts, new=None, *, quiet=False):
     if new is not None:
         log = reviews / "rounds.jsonl"
         old = log.read_text(encoding="utf-8") if log.exists() else ""
+        if (reviewed_base(new) != output("git", "-C", folder.parent.parent, "rev-parse", "HEAD")
+                or new["revision"] != review_revision(folder, new["stage"])):
+            sys.exit("Review target changed before recording. Request a fresh review.")
         if new["stage"] == "final":
             begin_handoff(folder, state)
         replace_private(log, old + ("\n" if old and not old.endswith("\n") else "") + json.dumps(new) + "\n")
@@ -1118,7 +1239,7 @@ def review_prompt(command, counts, is_panel=False):
             "before dispatch and final before completion. Check both after each decision. "
             "Private panel instructions supersede single-review examples for panel teams. ")
     return rules + (
-        "Codex must put all comments and its verdict in one reply. "
+        SINGLE_RULES + "Codex must put all comments and its verdict in one reply. "
         f"Lead: after EACH exchange pipe one JSON object via stdin to {command} --record-review. "
         "Use exactly these keys: stage (plan or final), revision (reviewed hash), request and reply "
         "(actual integer HCOM message event IDs in chronological order), lead and codex (each APPROVED "
@@ -1961,6 +2082,14 @@ def main():
     for cmd in required:
         if not shutil.which(cmd):
             sys.exit(f"Missing command: {cmd}")
+    if active and (opening or args.list):
+        live_panes = output("tmux", "list-panes", "-s", "-t", target, "-F",
+                            "#{window_name}|#{pane_dead}").splitlines()
+        for role in roles:
+            if live_panes.count(role + "|0") != 1:
+                print(f"WARNING: degraded review team. Missing or ambiguous {role} pane. "
+                      "Reconcile before requesting review. No replacement started.",
+                      file=sys.stderr, flush=True)
     if viewing:
         if args.list and saved_feature(folder):
             p = phases.read(folder)
@@ -2000,6 +2129,8 @@ def main():
             if is_panel or configured or (folder / "reviews/rounds.jsonl").exists() or decisions(folder):
                 state = ReviewState(folder, counts)
                 progress = state.rows
+                if any(not reviewed_base(row) for rounds in progress.values() for row in rounds):
+                    print("Unverified historical evidence. Run --check-reviews for details.")
                 plan = state.status(folder, "plan", review_revision(folder, "plan"))
                 print("Plan", plan, "ceiling", state.limits["plan"])
                 final = "BLOCKED"
@@ -2009,7 +2140,7 @@ def main():
                 print("Review rounds recorded:", ", ".join(
                     f"{s} {len(progress[s])}/{counts[s]}" for s in counts))
             else:
-                print("Review rounds required: plan 1, final 1 (agent instructions)")
+                print("Plan BLOCKED. Review rounds required: plan 1, final 1.")
         return view_project(target, args.view, roles)
     command = f"{shlex.quote(str(LAUNCHER))} {args.project}"
     common = (f"Project {args.project}. Once assigned, read {local}/PROTOCOL.md before acting. "
@@ -2063,11 +2194,11 @@ def main():
         lock.mkdir(mode=0o700, parents=True, exist_ok=True)
         with directory_lock(lock), directory_lock(folder):
             phases.guard(folder)
-            if is_panel or configured or (folder / "reviews/rounds.jsonl").exists() or decisions(folder):
-                status = check_reviews(folder, counts, "plan", tree)
-                prompt += (f" Plan status {status}. Recheck {command} --check-reviews plan from "
-                           f"{root} before work and delivery. Address assigned findings. "
-                           "USER_ACCEPTED preserves outstanding findings and separate approval requirements.")
+            heads = [git_at(repo, "rev-parse", "HEAD") for repo in (root, tree)]
+            status = check_reviews(folder, review_counts(folder)[0], "plan", tree)
+            prompt += (f" Plan status {status}. Recheck {command} --check-reviews plan from "
+                       f"{root} before work and delivery. Address assigned findings. "
+                       "USER_ACCEPTED preserves outstanding findings and separate approval requirements.")
             tasks, available, summary = worker_usage(folder, session)
             if not available:
                 sys.exit(f"{summary}. No worker started. Leave {task} pending and retry when a slot opens.")
@@ -2076,8 +2207,9 @@ def main():
                 sys.exit("Task window or workspace already active")
             if team_mode(target, bus) != yolo:
                 sys.exit("Team changed during worker launch. Check the session and retry.")
-            if revision != review_revision(folder, "plan"):
-                sys.exit("Plan changed during launch. Recheck the assignment.")
+            if (revision != review_revision(folder, "plan") or git_at(tree, "status", "--porcelain")
+                    or heads != [git_at(repo, "rev-parse", "HEAD") for repo in (root, tree)]):
+                sys.exit("Plan or checkout changed during launch. Recheck the assignment.")
             if managed:
                 mid = inbox.assignment(folder, session, name, tree, revision, prompt)
                 prompt += f" Claim launch assignment {mid} before starting and complete it after durable delivery."

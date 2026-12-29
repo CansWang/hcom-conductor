@@ -19,6 +19,14 @@ from unittest.mock import patch
 APP = Path(__file__).resolve().parents[1] / "hcom-project"
 
 
+def baseline(case, repo):
+    if sp.run(["git", "rev-parse", "--verify", "--quiet", "HEAD"], env=case.env, cwd=repo,
+              stdout=sp.DEVNULL).returncode:
+        case.cmd("git", "-c", "user.name=Test", "-c", "user.email=test@example.org",
+                 "commit", "--allow-empty", "-qm", "baseline", cwd=repo)
+    return case.cmd("git", "rev-parse", "HEAD", cwd=repo).strip()
+
+
 class Launcher(unittest.TestCase):
     def setUp(self):
         space = tempfile.TemporaryDirectory(prefix="hc-")
@@ -490,6 +498,7 @@ else:
         session, _ = self.attach(self.repo, "--yolo", "-j", "1")
         self.assertIn("Team permissions: YOLO", self.cmd(APP, "demo", "-l"))
         self.assertIn("YOLO", self.cmd("tmux", "show-options", "-t", session, "-v", "status-left"))
+        self.approved_plan()
         self.assertEqual(self.attach(self.repo), (session, "lead"))
         self.cmd(APP, "demo", "--worker", "A", tree)
         calls = self.team_calls(4)
@@ -532,6 +541,7 @@ else:
                  "commit", "--allow-empty", "-qm", "baseline")
         tree = self.base / "worker"
         self.cmd("git", "worktree", "add", "-qb", "task", tree)
+        self.approved_plan()
         worker = (APP, "demo", "--worker", "A")
         self.cmd(*worker, self.repo, fail=True)
         self.cmd(*worker, other, fail=True)
@@ -602,33 +612,84 @@ else:
         self.assertIn(stage + ":", output)
         return output.split("current revision ")[-1].split()[0]
 
-    def record_review(self, stage, revision, event, lead="APPROVED", codex="APPROVED"):
-        with (self.local / "demo/reviews/rounds.jsonl").open("a") as log:
-            print(json.dumps(dict(stage=stage, revision=revision, request=event,
-                                  reply=event+1, lead=lead, codex=codex)), file=log)
+    def record_review(self, stage, revision, event, lead="APPROVED", codex="APPROVED", *, legacy=False, repo=None):
+        root = repo or self.repo
+        row = dict(stage=stage, revision=revision, request=event, reply=event+1, lead=lead, codex=codex)
+        if not legacy:
+            base = baseline(self, root)
+            target = f"{stage} {revision} {base}"
+            row.update(single=dict(version=1, lead="lead-bird", review="review-owl", request=event,
+                                   reply=event+1, reply_to=event, base=base),
+                       request_text=f"Review\nHCO-REVIEW {target}",
+                       comments=f"Checked\nHCO-VERDICT {target} {codex}")
+        with (root / ".hcom-local/demo/reviews/rounds.jsonl").open("a") as log:
+            print(json.dumps(row), file=log)
+
+    def approved_plan(self, repo=None):
+        root = repo or self.repo
+        revision = self.cmd("git", "hash-object", ".hcom-local/demo/PLAN.md", cwd=root).strip()
+        self.record_review("plan", revision, 1, repo=root)
 
     def review_fixture(self):
+        baseline(self, self.repo)
         self.cmd(APP, "demo", "--init")
         folder = self.local / "demo"
         db = sqlite3.connect(folder / "bus/hcom.db")
         try:
-            db.execute("CREATE TABLE events(id INTEGER PRIMARY KEY, type TEXT, data TEXT)")
+            db.execute("""CREATE TABLE events(id INTEGER PRIMARY KEY, type TEXT, data TEXT,
+                         instance TEXT, timestamp TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%f+00:00')))""")
             for event in range(1, 13):
                 text = f"Review request {event}" if event % 2 else f"Comment {event}\n- edge case ✓"
                 event_data = {"text": text, "from": "bird" if event % 2 else "owl",
                               "delivered_to": ["owl" if event % 2 else "bird"], "sender_kind": "instance"}
-                db.execute("INSERT INTO events VALUES (?, 'message', ?)", (event, json.dumps(event_data)))
+                if not event % 2:
+                    event_data["reply_to_local"] = event - 1
+                db.execute("INSERT INTO events(id,type,data,instance) VALUES (?, 'message', ?, ?)",
+                           (event, json.dumps(event_data), event_data["from"]))
             db.commit()
         finally:
             db.close()
+        # Isolate archive fixtures from any concurrently running simulated teams.
+        tools = self.base / "archive-bin"
+        tools.mkdir()
+        (tools / "tmux").write_text("""#!/bin/sh
+case "$*" in
+    *HCOM_DIR) echo "HCOM_DIR=$HCOM_DIR";;
+    *session_created*) echo '1:2:100';;
+    *pane_dead*) printf '%%1|0|lead|\\n%%2|0|review|\\n';;
+    *) exit 1;;
+esac
+""")
+        members = [dict(name=f"{role}-{name}", tag=role, tool=client, process_bound=True,
+                        session_id=role, launch_context=dict(process_id=role, pane_id=pane))
+                   for role, name, client, pane in (("lead","bird","claude","%1"), ("review","owl","codex","%2"))]
+        (tools / "hcom").write_text("#!/bin/sh\necho '" + json.dumps(members) + "'\n")
+        for tool in tools.iterdir():
+            tool.chmod(0o700)
         return folder / "reviews"
 
-    def archive_round(self, stage, revision, event, fail=False, **extra):
+    def archive_round(self, stage, revision, event, fail=False, *, mutate=None, actor="lead", **extra):
         row = dict(stage=stage, revision=revision, request=event, reply=event+1,
                    lead="APPROVED", codex="APPROVED", assessment="Independent analysis",
                    response="Accepted the comment", resolution="Added regression coverage")
         row.update(extra)
-        return self.cmd(APP, "demo", "--record-review", stdin=json.dumps(row), fail=fail)
+        bus = self.local / "demo/bus"
+        base = self.cmd("git", "rev-parse", "HEAD").strip()
+        target = f"{stage} {revision} {base}"
+        with sqlite3.connect(bus / "hcom.db") as db:
+            for n, footer in ((event, "HCO-REVIEW " + target),
+                              (event+1, f"HCO-VERDICT {target} {row['codex']}")):
+                raw = db.execute("SELECT data FROM events WHERE id=?", (n,)).fetchone()
+                if raw:
+                    msg = json.loads(raw[0])
+                    msg["text"] = msg["text"].split("\nHCO-")[0] + "\n" + footer
+                    if mutate:
+                        mutate(n, msg)
+                    db.execute("UPDATE events SET data=? WHERE id=?", (json.dumps(msg), n))
+        db.close()
+        with patch.dict(self.env, HCOM_DIR=str(bus), HCOM_PROCESS_ID=actor,
+                        PATH=f"{self.base}/archive-bin:{self.env['PATH']}"):
+            return self.cmd(APP, "demo", "--record-review", stdin=json.dumps(row), fail=fail)
 
     def test_markdown_history(self):
         reviews = self.review_fixture()
@@ -692,12 +753,118 @@ else:
 
     def test_markdown_legacy(self):
         self.cmd(APP, "demo", "-p", "1", "--init")
-        self.record_review("plan", self.check_stage("plan"), 1)
+        self.record_review("plan", self.check_stage("plan"), 1, legacy=True)
         self.cmd(APP, "demo", "--reviews")
-        self.check_stage("plan", passed=True)
+        self.assertIn("Unverified historical", self.cmd(APP, "demo", "--check-reviews", "plan", fail=True))
         page = self.local / "demo/reviews/planning/round-01.md"
         self.assertIn("Not recorded", page.read_text())
         self.assertIn("APPROVED", page.read_text())
+
+    def test_default_dispatch_and_base(self):
+        tree, = self.prepare_workers(1)
+        self.attach(self.repo, "--context", "off")
+        worker = (APP, "demo", "--worker", "A", tree)
+        self.assertIn("Plan BLOCKED", self.cmd(APP, "demo", "-l"))
+        self.assertIn("Plan BLOCKED", self.cmd(*worker, fail=True))
+        self.assertEqual(json.loads(self.cmd(APP, "demo", "--inbox", "list"))["pending"], [])
+        self.approved_plan()
+        self.check_stage("plan", passed=True)
+        self.cmd("git", "checkout", "--orphan", "foreign", cwd=tree)
+        self.cmd("git", "-c", "user.name=Test", "-c", "user.email=test@example.org",
+                 "commit", "--allow-empty", "-qm", "foreign", cwd=tree)
+        self.assertIn("Plan BLOCKED", self.cmd(*worker, fail=True))
+        self.assertEqual(len(self.team_calls(3)), 3)
+        self.cmd("git", "checkout", "task0", cwd=tree)
+        for checkout in (self.repo, tree):
+            self.cmd("git", "-c", "user.name=Test", "-c", "user.email=test@example.org",
+                     "commit", "--allow-empty", "-qm", "descendant", cwd=checkout)
+        self.cmd(*worker)
+        self.wait_for_worker(tree)
+
+    def test_accepted_plan_worker_history(self):
+        tree, _, _ = self.blocked_plan()
+        self.cmd(APP, "demo", "--accept-plan", stdin="\n")
+        self.attach(self.repo, "--context", "off")
+        self.cmd("git", "checkout", "--orphan", "different", cwd=tree)
+        self.cmd("git", "-c", "user.name=Test", "-c", "user.email=test@example.org",
+                 "commit", "--allow-empty", "-qm", "unrelated", cwd=tree)
+        self.check_stage("plan", passed=True)
+        self.assertIn("Plan BLOCKED", self.cmd(APP, "demo", "--worker", "A", tree, fail=True))
+        self.assertEqual(len(self.team_calls(3)), 3)
+
+    def test_single_exchange_guards(self):
+        reviews = self.review_fixture()
+        log = reviews / "rounds.jsonl"
+        for stage, first in (("plan", 1), ("final", 3)):
+            revision = self.check_stage(stage)
+            original = log.read_bytes() if log.exists() else None
+            cases = [
+                ("lead", 0, {"from": "other"}), ("recipient", 0, {"delivered_to": ["peer"]}),
+                ("sender", 1, {"from": "other"}), ("external", 1, {"sender_kind": "external"}),
+                ("broadcast", 1, {"delivered_to": ["bird", "other"]}),
+                ("unlinked", 1, {"reply_to_local": first+10}), ("request-link", 0, {"reply_to_local": 9}),
+                ("verdict", 1, {"text": "CHANGES. Missing error handling."}),
+            ]
+            source = reviews.parent / "bus/hcom.db"
+            with sqlite3.connect(source) as db:
+                for label, offset, fields in cases:
+                    with self.subTest(stage=stage, label=label):
+                        n = first + offset
+                        saved = db.execute("SELECT data FROM events WHERE id=?", (n,)).fetchone()[0]
+                        self.archive_round(stage, revision, first, fail=True,
+                                           mutate=lambda i, msg: msg.update(fields) if i == n else None)
+                        db.execute("UPDATE events SET data=? WHERE id=?", (saved, n))
+                        db.commit()
+                for before, after in ((stage, "other"), (revision, "a"*40),
+                                      (baseline(self, self.repo), "f"*40), ("APPROVED", "CHANGES")):
+                    with self.subTest(stage=stage, field=before):
+                        self.archive_round(stage, revision, first, fail=True, mutate=lambda i, msg:
+                                           msg.update(text=msg["text"].replace(before, after)))
+                self.archive_round(stage, "a"*40, first, fail=True)
+                self.archive_round(stage, revision, first, actor="review", fail=True)
+                for field, invalid in (("instance", "stranger"), ("timestamp", "1970-01-01T00:00:00Z")):
+                    with self.subTest(stage=stage, field=field):
+                        previous = db.execute(f"SELECT {field} FROM events WHERE id=?", (first,)).fetchone()[0]
+                        db.execute(f"UPDATE events SET {field}=? WHERE id=?", (invalid, first))
+                        db.commit()
+                        self.archive_round(stage, revision, first, fail=True)
+                        db.execute(f"UPDATE events SET {field}=? WHERE id=?", (previous, first))
+                        db.commit()
+                self.assertEqual(log.read_bytes() if log.exists() else None, original)
+            db.close()
+            self.archive_round(stage, revision, first)
+            self.check_stage(stage, passed=True)
+        evidence = log.read_bytes()
+        (reviews.parent / "bus/hcom.db").unlink()
+        self.check_stage("final", passed=True)
+        log.write_bytes(evidence.replace(b" APPROVED\"", b" CHANGES\""))
+        self.cmd(APP, "demo", "--check-reviews", "final", fail=True)
+        log.write_bytes(evidence)
+        self.cmd("git", "-c", "user.name=Test", "-c", "user.email=test@example.org",
+                 "commit", "--allow-empty", "-qm", "same contents")
+        self.assertEqual(revision, self.check_stage("final"))
+
+    def test_historical_reconciliation(self):
+        self.cmd(APP, "demo", "--init", "-p", "2")
+        revision = self.check_stage("plan")
+        self.record_review("plan", revision, 1, legacy=True)
+        self.record_review("plan", revision, 3)
+        self.assertIn("Unverified historical", self.cmd(APP, "demo", "--check-reviews", "plan", fail=True))
+        log = self.local / "demo/reviews/rounds.jsonl"
+        original = log.read_bytes()
+        self.record_review("plan", revision, 5)
+        self.check_stage("plan", passed=True)
+        self.assertTrue(log.read_bytes().startswith(original))
+
+    def test_reattach_missing_reviewer(self):
+        self.start_tmux()
+        session, _ = self.attach(self.repo, "--context", "off")
+        self.cmd("tmux", "kill-window", "-t", session + ":review")
+        status = sp.run([APP, "demo", "-l"], cwd=self.repo, env=self.env, capture_output=True, text=True)
+        self.assertEqual(status.returncode, 0)
+        self.assertIn("degraded review team", status.stderr)
+        self.assertEqual(self.attach(self.repo), (session, "lead"))
+        self.assertNotIn("review", self.cmd("tmux", "list-windows", "-t", session, "-F", "#{window_name}"))
 
     def test_review_worker_gate(self):
         tree, = self.prepare_workers(1)
@@ -805,6 +972,7 @@ else:
     def test_last_slot_race_and_release(self):
         trees = self.prepare_workers(2)
         session, _ = self.attach(self.repo, "--max-workers", "1")
+        self.approved_plan()
         self.assertIn("Workers: 0/1", self.cmd(APP, "demo", "-l"))
 
         def request(n):
@@ -836,6 +1004,7 @@ else:
     def test_shared_cpu_limit(self):
         first, = self.prepare_workers(1)
         session, _ = self.attach(self.repo)
+        self.approved_plan()
         self.assertIn("Workers: 0/3", self.cmd(APP, "demo", "--list"))
         self.cmd(APP, "demo", "--worker", "A", first)
         other = self.base / "other"
@@ -847,6 +1016,7 @@ else:
         self.cmd("git", "worktree", "add", "-qb", "other-task", other_tree, cwd=other)
         one_cpu = ["python3", "-c", "import os,sys; os.sched_setaffinity(0, {min(os.sched_getaffinity(0))}); "
                    "os.execv(sys.argv[1], sys.argv[1:])", str(APP), "demo"]
+        self.approved_plan(other)
         usage = self.cmd(*one_cpu, "-l", cwd=other)
         self.assertIn("0/8 in this feature, 1/1 CPU slots", usage)
         self.cmd(*one_cpu, "--worker", "B", other_tree, cwd=other, fail=True)
@@ -1230,7 +1400,7 @@ Verify Repeat the test and count one saved order."""
         passed = "TL;DR One click saves one order.\nEvidence The single-click check passed."
         with sqlite3.connect(reviews.parent / "bus/hcom.db") as db:
             for event, body in ((2, issue), (4, passed), (6, passed)):
-                db.execute("UPDATE events SET data=? WHERE id=?", (json.dumps({"text": body}), event))
+                db.execute("UPDATE events SET data=json_set(data, '$.text', ?) WHERE id=?", (body, event))
         db.close()
         return reviews, issue, passed
 
@@ -1294,7 +1464,7 @@ Verify Repeat the test and count one saved order."""
         report = self.cmd(APP, "demo", "--check-reviews", "plan", fail=True)
         self.assertIn("more required rounds remain", report)
         self.assertNotIn("requested changes", report)
-        self.record_review("plan", rev, 3, codex="CHANGES")
+        self.record_review("plan", rev, 3, codex="CHANGES", legacy=True)
         log = self.local / "demo/reviews/rounds.jsonl"
         original = log.read_bytes()
         report = self.cmd(APP, "demo", "--check-reviews", "plan", fail=True)
@@ -1419,6 +1589,7 @@ with open(os.environ"""))
         session, _ = self.attach(sub, "--config", "small.toml")
         self.path = self.local / "demo/context"
         self.wait_context(lambda: self.context_state().get("config", {}).get("threshold") == 56)
+        self.approved_plan()
         self.assertIn("Coordination: legacy", self.cmd(APP, "demo", "-l"))
         self.cmd(APP, "demo", "--worker", "a", tree, fail=True)
         self.assertEqual(len(self.team_calls(3)), 3)
@@ -1803,6 +1974,7 @@ with open(os.environ"""))
         self.cmd("tmux", "set-environment", "-u", "-t", session, "HCO_COORDINATION")
         self.cmd(APP, "demo", "--coordination", "managed", fail=True)
         self.assertIn("Coordination: legacy", self.cmd(APP, "demo", "-l"))
+        self.approved_plan()
         self.assertFalse((old / "coordination").exists())
         self.cmd(APP, "demo", "--worker", "A", tree)
         self.assertFalse(any("--inbox" in " ".join(a) for a in self.team_calls(4)))
@@ -1823,6 +1995,7 @@ with open(os.environ"""))
     def test_coordination_worker_assignment(self):
         tree, = self.prepare_workers(1)
         session, _ = self.attach(self.repo, "--context", "off")
+        self.approved_plan()
         self.assertIn("Coordination: managed", self.cmd(APP, "demo", "-l"))
         self.cmd(APP, "demo", "--worker", "A", tree)
         for args in self.team_calls(4):
@@ -1865,6 +2038,7 @@ with open(os.environ"""))
         self.cmd("git", "init", "-q", other)
         second, _ = self.attach(other, "--yolo", "--context", "off")
         self.assertNotEqual(first, second)
+        self.approved_plan()
         for repo in (self.repo, other):
             listing = self.cmd(APP, "demo", "-l", cwd=repo)
             self.assertIn("Team permissions: YOLO", listing)

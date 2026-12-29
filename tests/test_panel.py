@@ -567,6 +567,49 @@ sys.stdout.write("200")
 
         return runpy.run_path(str(APP))["review_revision"](self.folder, stage)
 
+    def test_single_managed_receipts(self):
+        self.prepare()
+        self.default.unlink()
+        calls = self.launch(count=3)
+        for args in filter(bool, calls):
+            self.assertIn("HCO-VERDICT", args[-1])
+        self.env.update(HCOM_DIR=str(self.folder / "bus"), HCOM_PROCESS_ID="lead")
+        with sqlite3.connect(self.folder / "bus/hcom.db") as db:
+            db.execute("""CREATE TABLE events(id INTEGER PRIMARY KEY, type TEXT, data TEXT,
+                        instance TEXT GENERATED ALWAYS AS (json_extract(data, '$.from')),
+                        timestamp TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%f+00:00')))""")
+            db.execute("INSERT INTO events(type,data) VALUES('life','{}')")
+        db.close()
+        base = self.cmd("git", "rev-parse", "HEAD").strip()
+        for stage in ("plan", "final"):
+            revision = self.revision(stage)
+            target = f"{stage} {revision} {base}"
+            request = dict(id=stage, to=["review"], kind="review", stage=stage, revision=revision,
+                           text=f"Check the evidence\nHCO-REVIEW {target}", base=base)
+            def send(body):
+                out = self.cmd(APP, "demo", "--inbox", "send", stdin=json.dumps(body))
+                return json.loads(out)["routes"][0]["event"]
+            event = send(request)
+            self.env["HCOM_PROCESS_ID"] = "review"
+            self.cmd(APP, "demo", "--inbox", "claim", stage)
+            reply = dict(request, to=["lead"], id=stage+"-reply", reply_to=event,
+                         text=f"TL;DR Checked\nEvidence test\nHCO-VERDICT {target} APPROVED")
+            answer = send(reply)
+            self.cmd(APP, "demo", "--inbox", "complete", stage, stdin='{"result":"sent verdict"}')
+            self.env["HCOM_PROCESS_ID"] = "lead"
+            self.cmd(APP, "demo", "--inbox", "claim", reply["id"])
+            row = dict(stage=stage, revision=revision, request=event, reply=answer,
+                       lead="APPROVED", codex="APPROVED", assessment="checked", response="ok", resolution="done")
+            original = self.roles["review"]["session_id"]
+            self.roles["review"]["session_id"] = "different"
+            (self.base / "members").write_text(json.dumps(list(self.roles.values())))
+            self.cmd(APP, "demo", "--record-review", stdin=json.dumps(row), fail=True)
+            self.roles["review"]["session_id"] = original
+            (self.base / "members").write_text(json.dumps(list(self.roles.values())))
+            self.cmd(APP, "demo", "--record-review", stdin=json.dumps(row))
+            self.assertIn(stage.title()+" APPROVED", self.cmd(APP, "demo", "--check-reviews", stage))
+            self.cmd(APP, "demo", "--inbox", "complete", reply["id"], stdin='{"result":"archived"}')
+
     def test_failed_wake_keeps_pending_seats(self):
         self.prepare()
         self.launch("--no-yolo")

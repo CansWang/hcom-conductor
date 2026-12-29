@@ -44,12 +44,12 @@ Illustrative exchange, with the actual revision and event number substituted at 
 
 ```bash
 # Lead
-echo '{"id":"plan-r1","to":["review"],"kind":"review","stage":"plan","revision":"REPLACE","text":"Review this plan and base commit ..."}' | hco demo --inbox send
+echo '{"id":"plan-r1","to":["review"],"kind":"review","stage":"plan","revision":"REVISION","base":"BASE","text":"Review the plan and evidence.\nHCO-REVIEW plan REVISION BASE"}' | hco demo --inbox send
 
 # Reviewer
 hco demo --inbox show plan-r1
 hco demo --inbox claim plan-r1
-echo '{"id":"verdict-r1","to":["lead"],"kind":"review","stage":"plan","revision":"REPLACE","reply_to":42,"text":"Full findings and verdict ..."}' | hco demo --inbox send
+echo '{"id":"verdict-r1","to":["lead"],"kind":"review","stage":"plan","revision":"REVISION","base":"BASE","reply_to":42,"text":"TL;DR Findings ...\nEvidence ...\nHCO-VERDICT plan REVISION BASE APPROVED"}' | hco demo --inbox send
 echo '{"result":"Linked HCOM verdict event 43"}' | hco demo --inbox complete plan-r1
 ```
 
@@ -106,6 +106,15 @@ Before handing control back, compare earlier findings with the current evidence.
 ## Carry out the review
 
 **TL;DR** Check the live requirements for both stages, preserve each exchange and escalate unresolved findings to the user.
+
+For a **single Codex reviewer**, end the request and the single linked reply with the following exact lines after the full explanation. Replace STAGE with `plan` or `final`, REVISION with the current full stage hash, BASE with the full commit from `git rev-parse HEAD`, and VERDICT with `APPROVED` or `CHANGES`. Use a fresh request for each exchange. Use the panel procedure instead when assigned a panel.
+
+```text
+HCO-REVIEW STAGE REVISION BASE
+HCO-VERDICT STAGE REVISION BASE VERDICT
+```
+
+In managed mode put matching stage, revision and base in both messages. Set the reply's `reply_to` to the actual request event number. In legacy mode send directly to the assigned peer and link with `--reply-to`. The active lead records the exchange while both agents still have their original identities and the snapshot is current. Resolve inconsistent evidence before continuing. Unverified historical rounds stay in the archive and cannot count toward ordinary approval. Never edit them to add proof.
 
 Follow the planning and final round counts in the launch instructions. Each round needs both the lead's independent assessment and a new linked Codex verdict. Give successive passes distinct areas to examine. For every round, including default settings, the lead runs the stage check before and after review. Codex sends one complete reply containing its comments and verdict. The lead uses the supplied `--record-review` command with both message IDs, the reviewed revision, both verdicts, its own full assessment, a response to every finding and each resolution or outstanding issue. Record follow-up fixes in the next round. Stop and report any recording failure. Link the resulting `reviews/README.md` index from STATUS.md. Never edit the generated index or log by hand. An early approval does not end the stage. The lead and reviewer both run `--check-reviews plan` before each planning round and after any user decision. Read the current planning ceiling there. A blocked check while gathering reviews is expected.
 

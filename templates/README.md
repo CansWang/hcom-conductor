@@ -14,6 +14,8 @@ Use `hco -l` to list saved features and `hco -r` to choose a stopped feature for
 
 Use `hco my-feature -l` to see the windows or jump to one with `--claude`, `--codex`, `--dashboard` or `--view work-A`. Press Ctrl+b then w to choose a window, or Ctrl+b then d to detach.
 
+Even the first worker needs a passing plan check. The lead and worker checkouts must both include the reviewed or explicitly accepted starting commit in their history. For single Codex teams, follow the [review message format](PROTOCOL.md#carry-out-the-review). A historical exchange with no proof remains readable. Request fresh verification and extend the affected stage if necessary.
+
 Each [review report](PROTOCOL.md#explain-every-review) starts with a short explanation. Each blocker gets a drawing, an example, the consequence of accepting it and a way to check the fix. Use `--check-reviews plan` or `--check-reviews final` to see the current status and any missing explanations.
 
 New features use [managed coordination](PROTOCOL.md#managed-inbox). Check `hco my-feature -l` and `hco my-feature --inbox list`. Old saved features keep legacy coordination until a fresh start with `hco my-feature --coordination managed`. Reattaching cannot migrate an active team. Preserve existing work and resolve uncertain deliveries before proceeding. Never use removal to upgrade.
