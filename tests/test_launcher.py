@@ -1471,6 +1471,166 @@ with open(os.environ"""))
         self.assertFalse((self.local / "demo").exists())
         self.assertFalse((self.base / "calls").exists())
 
+    def supervisor_state(self, filename="supervisor.json"):
+        path = self.path / filename
+        return json.loads(path.read_text()) if path.exists() else {}
+
+    def healthy_child(self, previous=None):
+        record = self.supervisor_state()
+        pulse = self.supervisor_state("heartbeat.json")
+        return (record.get("status") == "running" and record["instance"] != previous
+                and pulse.get("instance") == record["instance"] and pulse.get("success") and not pulse["error"])
+
+    def monitor_signal(self, field, sig):
+        # Signal only the descriptor-verified process in this test's disposable team.
+        import hco_context as ctx
+        record = self.supervisor_state()
+        self.assertTrue(ctx.active_child(self.path, self.context_state()["team"], record,
+                                         self.supervisor_state("heartbeat.json")))
+        os.kill(record[field], sig)
+
+    def test_supervisor_restart_preserves_team(self):
+        self.context_team("--context", "assist", "--prepare-threshold", "69")
+        self.sample_context(81)
+        self.sample_context(82)
+        self.wait_context(self.messages.exists)
+        self.wait_context(self.healthy_child)
+        token = self.agent_state()["request"]
+        note = json.dumps(dict(note="keep", jobs={"CI":"running"}, request=token))
+        with patch.dict(self.env, HCOM_DIR=str(self.local/"demo/bus"), HCOM_PROCESS_ID="process"):
+            self.cmd(APP, "demo", "--context-agent", "defer", stdin=note)
+            self.cmd(APP, "demo", "--restart-monitor", fail=True)
+        old = self.supervisor_state()
+        panes = ("tmux", "list-panes", "-s", "-t", self.session, "-F", "#{pane_id} #{pane_pid}")
+        initial = self.cmd(*panes)
+        checkpoint, = [p for p in self.path.glob("*.json") if len(p.stem) == 64]
+        saved = checkpoint.read_bytes()
+        self.assertIn("successful sweep", self.cmd(APP, "demo", "--restart-monitor"))
+        new = self.supervisor_state()
+        self.assertEqual(old["parent"], new["parent"])
+        self.assertNotEqual(old["child"], new["child"])
+        self.assertEqual(new["restarts"], [])
+        self.assertTrue(self.healthy_child(old["instance"]))
+        self.assertEqual(initial, self.cmd(*panes))
+        self.assertEqual(saved, checkpoint.read_bytes())
+        self.assertEqual(self.agent_state()["request"], token)
+        self.assertEqual(self.context_state()["config"]["threshold"], 69)
+        self.assertEqual(len(self.messages.read_text().splitlines()), 1)
+        self.assertIn("Supervisor active", self.cmd(APP, "demo", "--diagnose"))
+
+    def test_supervisor_crash_budget(self):
+        self.context_team("--context", "observe")
+        self.wait_context(self.healthy_child)
+        for index, delay in enumerate([1, 2, 4], start=1):
+            old = self.supervisor_state()
+            self.monitor_signal("child", signal.SIGKILL)
+            self.wait_context(lambda: self.supervisor_state()["status"] == "backoff")
+            self.assertEqual(self.supervisor_state()["delay"], delay)
+            self.wait_context(lambda: self.healthy_child(old["instance"]))
+            self.assertEqual(len(self.supervisor_state()["restarts"]), index)
+        self.monitor_signal("child", signal.SIGKILL)
+        self.wait_context(lambda: self.supervisor_state()["status"] == "exhausted")
+        self.wait_context(self.monitor_free)
+        self.assertIn("restart limit reached", self.cmd(APP, "demo", "-l"))
+        self.attach(self.repo)
+        self.assertTrue(self.monitor_free())
+        self.assertFalse(self.messages.exists())
+
+    def test_supervisor_restart_guardrails(self):
+        import fcntl
+        self.context_team("--context", "observe")
+        self.wait_context(self.healthy_child)
+        old = self.supervisor_state()
+        fd = os.open(self.path.parent, os.O_DIRECTORY)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            self.cmd(APP, "demo", "--restart-monitor", fail=True)
+        finally:
+            os.close(fd)
+        self.cmd(APP, "demo", "--restart-monitor", "--context", "assist", fail=True)
+        self.assertFalse((self.path/"restart.json").exists())
+        self.monitor_signal("parent", signal.SIGKILL)
+        self.wait_context(lambda: "no verified supervisor" in self.cmd(APP, "demo", "-l"))
+        self.cmd(APP, "demo", "--restart-monitor", fail=True)
+        self.attach(self.repo)
+        self.assertFalse(self.monitor_free())
+        self.assertEqual(old["instance"], self.supervisor_state("heartbeat.json")["instance"])
+        self.cmd(APP, "demo", "--context", "off")
+        self.wait_context(self.monitor_free)
+        self.cmd(APP, "demo", "--restart-monitor", fail=True)
+        self.assertTrue(self.monitor_free())
+
+    def test_supervisor_frozen_monitor(self):
+        import hco_context as ctx
+        self.context_team("--context", "observe")
+        self.wait_context(self.healthy_child)
+        initial = self.supervisor_state()
+        self.monitor_signal("child", signal.SIGSTOP)
+        try:
+            pulse = self.supervisor_state("heartbeat.json")
+            with ctx.locked(self.path):
+                self.assertIn("Supervisor active", self.cmd(APP, "demo", "-l"))
+                self.cmd(APP, "demo", "--restart-monitor", fail=True)
+            ctx.write(self.path / "heartbeat.json", dict(pulse, success=time.time() - 60))
+            self.assertIn("no successful sweep", self.cmd(APP, "demo", "-l"))
+            self.cmd(APP, "demo", "--restart-monitor", fail=True)
+            ctx.write(self.path / "heartbeat.json", dict(pulse, version=999))
+            self.cmd(APP, "demo", "--restart-monitor", fail=True)
+            self.assertFalse((self.path / "restart.json").exists())
+            self.assertEqual(self.supervisor_state()["child"], initial["child"])
+            self.assertFalse(self.monitor_free())
+        finally:
+            os.kill(initial["child"], signal.SIGCONT)
+        self.wait_context(lambda: self.supervisor_state("heartbeat.json").get("version") == ctx.MONITOR_VERSION)
+
+    def test_supervisor_concurrent_restart(self):
+        self.context_team("--context", "observe")
+        self.wait_context(self.healthy_child)
+        self.monitor_signal("child", signal.SIGSTOP)
+        cmd = [APP, "demo", "--restart-monitor"]
+        with sp.Popen(cmd, cwd=self.repo, env=self.env, text=True, stdout=sp.PIPE, stderr=sp.PIPE) as first:
+            try:
+                self.wait_context(lambda: (self.path / "restart.json").exists())
+                ticket = self.supervisor_state("restart.json")["ticket"]
+                self.cmd(*cmd, fail=True)
+                self.assertEqual(self.supervisor_state("restart.json")["ticket"], ticket)
+            finally:
+                self.monitor_signal("child", signal.SIGCONT)
+            out, err = first.communicate(timeout=8)
+            self.assertEqual(first.returncode, 0, (out, err))
+        self.assertEqual(self.supervisor_state()["replacement"], ticket)
+        self.assertEqual(self.supervisor_state()["restarts"], [])
+        self.assertFalse(self.messages.exists())
+
+    def test_supervisor_failure_and_recovery(self):
+        self.context_team("--context", "observe")
+        self.wait_context(self.healthy_child)
+        self.members.write_text("invalid")
+        pulse = lambda: self.supervisor_state("heartbeat.json")
+        self.wait_context(lambda: pulse()["error"])
+        failed = pulse()
+        self.assertLess(failed["success"], failed["attempt"])
+        self.assertIn("sweep failed", self.cmd(APP, "demo", "-l"))
+        self.cmd(APP, "demo", "--restart-monitor", fail=True)
+        self.assertNotEqual(failed["instance"], pulse()["instance"])
+        self.assertIsNone(pulse()["success"])
+        self.members.write_text(json.dumps([self.agent]))
+        self.wait_context(self.healthy_child)
+        self.assertFalse(self.messages.exists())
+
+    def test_supervisor_stop_during_backoff(self):
+        import hco_context as ctx
+        self.stop_team("--context", "observe")
+        self.path = self.folder / "context"
+        self.wait_context(self.healthy_child)
+        before = self.supervisor_state()
+        self.monitor_signal("child", signal.SIGKILL)
+        self.wait_context(lambda: self.supervisor_state()["status"] == "backoff")
+        self.cmd(APP, "demo", "--stop")
+        self.wait_context(lambda: not ctx.running(self.path, "supervisor.lock"))
+        self.assertTrue(self.monitor_free())
+        self.assertEqual(self.supervisor_state()["instance"], before["instance"])
+
     def test_context_default_launch(self):
         self.start_tmux()
         self.session, _ = self.attach(self.repo)

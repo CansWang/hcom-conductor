@@ -1,6 +1,6 @@
 # HCO coordination reliability plan
 
-**TL;DR** Save every handoff before attempting delivery. Show who owes the next step, protect active work and recover only the unfinished step. Start with the two places where a crash can leave a review stuck. The reliability branch implements the first two stages. Monitor supervision, stricter dispatch gates and reviewer replacement remain proposed. See the [offline comparison](../benchmarks/continuity/README.md#handoff-failure-drill).
+**TL;DR** Save every handoff before attempting delivery. Show who owes the next step, protect active work and recover only the unfinished step. Start with the two places where a crash can leave a review stuck. The reliability branch implements the first three stages. Stricter dispatch gates and reviewer replacement remain proposed. See the [offline comparison](../benchmarks/continuity/README.md#handoff-failure-drill).
 
 HCO is the conductor. HCOM carries messages between agents. A wake notice asks an agent to inspect saved work. A receipt links a message to a recorded HCOM event. Neither proves that the work is finished.
 
@@ -66,10 +66,10 @@ Count a saved draft, test result, verified receipt, checkpoint acknowledgement o
 
 **TL;DR** A stopped monitor cannot restart itself. Give it a small independent supervisor and a safe replacement path.
 
-Extend [monitor lifecycle handling](../hco_context.py) and the [launcher](../hcom-project). On new launches, use a lightweight parent process to supervise the existing monitor. No extra model, worker slot or interactive pane. Record monitor version, team identity, last attempted poll, last successful sweep and last error separately. A failed poll must not count as healthy.
+The [monitor lifecycle](../hco_context.py) and [launcher](../hcom-project) now start a supervisor for each enabled monitor. No extra model, worker slot or interactive pane is needed. The supervisor owns `supervisor.lock` and tracks the exact child in `supervisor.json`. Only the monitor holds `monitor.lock` during polling. Its private `heartbeat.json` records the monitor version, team identity, last attempted poll, last successful sweep and current error separately. A failed poll cannot establish successful replacement. See [operator instructions](../README.md#check-or-replace-a-monitor).
 
 - Restart a confirmed exited child only for the same live team with monitoring enabled. Require the exclusive monitor lock. Limit restarts to three in ten minutes with increasing delays. A stale heartbeat with a live lock holder requires inspection. Report a missing supervisor on status or reattachment.
-- Plan an operator-only `hco demo --restart-monitor`. Verify the exact process, team and lock, request a clean exit at a poll boundary, wait for lock release and verify a successful replacement sweep. Refuse ambiguous identities, concurrent shutdown or incompatible state. On failure, report the last completed step and preserve the records. Never kill an agent or toggle monitoring off.
+- Use the operator-only `hco demo --restart-monitor`. A short-lived request in `restart.json` targets the current monitor instance. Only that monitor can accept it at a poll boundary. The parent waits for exit before acquiring a new monitor lock. The launcher checks the matching replacement and its first successful sweep. Ambiguous identities, concurrent shutdown and incompatible state block the request. Failures preserve the records. HCO never kills an agent or toggles monitoring off during replacement.
 - Keep existing context settings, checkpoint identifiers, pending notices and retry counts. With monitoring off, leave it off. In observe mode send nothing.
 
 ## 4. Protect approval and reviewer identity

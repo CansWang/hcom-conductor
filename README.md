@@ -394,7 +394,24 @@ two fresh high readings → one request → test running → defer
 3. Only an active agent gets a request. For example, a reviewer at 80% can finish a failing test, explain it and submit the verdict before declaring readiness. Jobs and analysis are reported by the agent. HCO cannot independently discover every detached process. Preparation requests never wake idle agents, send keystrokes or force compaction. The [watchdog](#recover-stalled-handoffs) can wake an idle agent for an unfinished handoff or a detected compaction, even with an empty inbox.
 4. A native compaction marker initiates [checkpoint recovery](templates/PROTOCOL.md#save-and-restore-context). Two fresh readings below 60% (or 80% of your threshold if lower) also rearm preparation. At the default 65%, both readings must be below 52%. A usage drop alone never proves compaction. Short-lived events can go unseen between samples.
 
-One background Python process per enabled feature survives detachment, uses no worker slot or extra tmux window and exits when its team stops. Reopen the feature to restart a stopped monitor. Private settings, bounded status history and per-session notes live under `.hcom-local/demo/context/`. Keep secrets out of notes. See the [design and safety limits](docs/context-compaction-plan.md).
+Each enabled feature has one Python monitor and a small supervisor. They survive detachment, use no worker slots or extra tmux windows and exit when the team stops. Private settings, monitor status and per-session notes live under `.hcom-local/demo/context/`. Keep secrets out of notes. See the [design and safety limits](docs/context-compaction-plan.md).
+
+## Check or replace a monitor
+
+**TL;DR** Check `hco demo -l` first. If a supervised monitor exits unexpectedly, HCO restarts it automatically. To load compatible monitor changes while keeping a running team, use `hco demo --restart-monitor` from your own terminal.
+
+```text
+Supervisor ── watches one monitor ──► poll and check handoffs
+   │                                       │
+   ├─ confirmed crash ── wait and retry    ├─ replacement requested
+   │                                       └─ finish poll and exit
+   └─ verify same team + exclusive lock ──► new monitor ──► first successful sweep
+```
+
+- **Crash.** The supervisor waits 1, 2 and 4 seconds before retries. After three automatic restarts within ten minutes it stops retrying. Check the error, resolve the cause and reopen the feature after the retry window clears. Closing the team or setting `--context off` prevents further starts.
+- **No recent success.** An attempted poll and a successful sweep are tracked separately. After two sampling intervals plus 15 seconds without a successful sweep, inspect the live process. A stuck process holding its lock is never forcibly replaced. If the supervisor itself disappears, a surviving monitor keeps working. Status warns that automatic restart is unavailable.
+- **Operator replacement.** HCO checks the monitor and supervisor identities, asks the monitor to exit between polls and verifies a successful sweep by the replacement. Allow up to 20 seconds for confirmation. On failure or timeout, recheck `-l` before retrying. The command preserves agent panes, settings, checkpoints, outstanding messages and reminder limits. It does not reload agent instructions.
+- **Older teams.** An unsupervised monitor cannot handle the replacement request. Leave it running until a fresh team start. The command also refuses disabled monitoring, incompatible state, concurrent replacement and shutdown. Use `--recover` for eligible handoff reminders on an existing team.
 
 ## Recover stalled handoffs
 

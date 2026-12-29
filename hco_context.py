@@ -1,5 +1,5 @@
 """Feature-local context observation and cooperative checkpoint requests."""
-from contextlib import contextmanager
+from contextlib import contextmanager, ExitStack
 from datetime import datetime
 import fcntl
 import hashlib
@@ -21,6 +21,11 @@ ACTIONS = ("show", "checkpoint", "defer", "ready", "recovered")
 # interactive client. No terminal command injection is a supported fallback.
 LIMITATION = "assist only: no guarded compaction trigger"
 READY_TTL = 60
+MONITOR_VERSION = 1
+REPLACE = 75
+BACKOFF = (1, 2, 4)
+RESTART_WINDOW = 600
+REPLACE_TIMEOUT = 20
 WATCH = dict(recovery_seconds=60, reminder_seconds=180, alert_seconds=600, max_reminders=3)
 TAIL_BYTES = 1024 * 1024
 
@@ -67,13 +72,24 @@ def write(path, data):
 
 
 @contextmanager
-def locked(path):
+def locked(path, *, timeout=None):
     """Short state transactions. The monitor's lifetime lock is separate."""
     if path.is_symlink() or not path.is_dir() or path.stat().st_mode & 0o077:
         raise ValueError("Context directory must be private")
     fd = os.open(path, os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY)
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
+        if timeout is None:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        else:
+            deadline = time.monotonic() + timeout
+            while True:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        raise ValueError("Monitor state busy. Inspect -l before retrying.") from None
+                    time.sleep(.05)
         yield
     finally:
         os.close(fd)
@@ -144,8 +160,8 @@ def session_key(folder, session):
                "#{pid}:#{session_id}:#{session_created}").splitlines()[0]
 
 
-def monitor_lock(path):
-    lock = path / "monitor.lock"
+def monitor_lock(path, name="monitor.lock"):
+    lock = path / name
     check_file(lock)
     fd = os.open(lock, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
     try:
@@ -156,14 +172,66 @@ def monitor_lock(path):
     return fd
 
 
-def running(path):
-    if not (path / "monitor.lock").exists():
+def running(path, name="monitor.lock"):
+    if not (path / name).exists():
         return False
-    fd = monitor_lock(path)
+    fd = monitor_lock(path, name)
     if fd is None:
         return True
     os.close(fd)
     return False
+
+
+def owner(path, name, pid, fd):
+    """Require the exact private lock file, live descriptor and kernel lock."""
+    if type(pid) is not int or type(fd) is not int or pid <= 0 or fd < 0:
+        return False
+    try:
+        return (os.path.samefile(path / name, f"/proc/{pid}/fd/{fd}") and running(path, name))
+    except OSError:
+        return False
+
+
+def supervised(path, team, record):
+    return (record.get("team") == team and record.get("version") == MONITOR_VERSION
+            and owner(path, "supervisor.lock", record.get("parent"), record.get("parent_fd")))
+
+
+def active_child(path, team, record, pulse):
+    return (supervised(path, team, record) and record.get("status") == "running"
+            and pulse.get("version") == MONITOR_VERSION and pulse.get("team") == team
+            and record["parent"] == pulse.get("parent")
+            and record.get("instance") and record["instance"] == pulse.get("instance")
+            and record["child"] == pulse.get("pid") and record["child_fd"] == pulse.get("fd")
+            and owner(path, "monitor.lock", record["child"], record["child_fd"])
+            and (path / "monitor.lock").read_text() == team)
+
+
+def recent_restarts(record, now):
+    return [t for t in record.get("restarts", []) if now - t < RESTART_WINDOW]
+
+
+def spawn_supervisor(folder, session, key):
+    """Reserve both locks before detaching so simultaneous reattaches cannot start two senders."""
+    with ExitStack() as cleanup:
+        locks = []
+        for name in ("supervisor.lock", "monitor.lock"):
+            fd = monitor_lock(folder / "context", name)
+            if fd is None:
+                return False
+            cleanup.callback(os.close, fd)
+            locks.append(fd)
+        parent, child = locks
+        for fd in locks:
+            os.ftruncate(fd, 0)
+            os.write(fd, key.encode())
+        env = {k: v for k, v in os.environ.items() if not k.startswith("HCOM_")}
+        env["HCOM_DIR"] = str(folder / "bus")
+        sp.Popen([sys.executable, "-I", "-B", str(Path(__file__).resolve()), str(folder),
+                  session, key, str(child), "supervise", str(parent)], cwd=folder.parent.parent,
+                 env=env, pass_fds=locks, stdin=sp.DEVNULL, stdout=sp.DEVNULL, stderr=sp.DEVNULL,
+                 start_new_session=True)
+        return True
 
 
 def start(folder, session):
@@ -172,32 +240,120 @@ def start(folder, session):
         return
     private_dir(folder)
     key = session_key(folder, session)
-    # A replacement team may start while the previous monitor is exiting.
     deadline = time.monotonic() + 7
     while True:
         with locked(path):
             if settings(path, key)["mode"] == "off":
                 return
-            fd = monitor_lock(path)
-            if fd is not None:
-                break
-            if (path / "monitor.lock").read_text() == key:
-                return
+            if running(path, "supervisor.lock"):
+                if (path / "supervisor.lock").read_text() == key:
+                    return
+            elif running(path):
+                if (path / "monitor.lock").read_text() == key:
+                    print("WARNING: monitor has no supervisor. Leave it running until a fresh team start.",
+                          file=sys.stderr)
+                    return
+            else:
+                record = read(path / "supervisor.json")
+                if record.get("team") == key and len(recent_restarts(record, time.time())) >= len(BACKOFF):
+                    print("WARNING: monitor restart limit reached. Inspect -l before reopening.", file=sys.stderr)
+                    return
+                if spawn_supervisor(folder, session, key):
+                    return
         if time.monotonic() >= deadline:
             raise ValueError("Previous context monitor is still exiting. Reopen the feature.")
         time.sleep(.1)
+
+
+@contextmanager
+def lifecycle(folder, *, blocking=True):
+    """Share the launcher feature lock with other readers. Shutdown has exclusive ownership."""
+    fd = os.open(folder, os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY)
     try:
-        os.ftruncate(fd, 0)
-        os.write(fd, key.encode())
-        # Pass the already-held lock to a noninteractive child, never a tmux pane.
-        env = {k: v for k, v in os.environ.items() if not k.startswith("HCOM_")}
-        env["HCOM_DIR"] = str(folder / "bus")
-        sp.Popen([sys.executable, "-I", "-B", str(Path(__file__).resolve()), str(folder),
-                  session, key, str(fd)], cwd=folder.parent.parent, env=env,
-                 pass_fds=(fd,), stdin=sp.DEVNULL, stdout=sp.DEVNULL, stderr=sp.DEVNULL,
-                 start_new_session=True)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH | (0 if blocking else fcntl.LOCK_NB))
+        except BlockingIOError:
+            raise ValueError("Feature busy or stopping. Monitor replacement refused.") from None
+        yield
     finally:
         os.close(fd)
+
+
+def stale(record, pulse, config):
+    return time.time() - (pulse.get("success") or record["started"]) > 2 * config["interval"] + 15
+
+
+def monitor_health(path, team, config):
+    record = read(path / "supervisor.json")
+    pulse = read(path / "heartbeat.json")
+    if not supervised(path, team, record):
+        if running(path):
+            return "ATTENTION: monitor has no verified supervisor. Inspect before a fresh team start."
+        if record.get("team") == team and record.get("status") == "exhausted":
+            return "ATTENTION: monitor restart limit reached. Inspect failures and reopen after cooldown."
+        return "Monitor stopped. Reopen the feature to restart."
+    if record.get("status") == "backoff":
+        return f"Supervisor waiting {record['delay']}s after monitor exit {record['exit']}."
+    if not active_child(path, team, record, pulse):
+        return "Supervisor waiting for a verified monitor heartbeat."
+    age = int(time.time() - (pulse.get("success") or record["started"]))
+    info = (f"Supervisor active · monitor v{MONITOR_VERSION} · "
+            f"{len(recent_restarts(record, time.time()))} automatic restarts in 10 min")
+    if stale(record, pulse, config):
+        return f"ATTENTION: no successful sweep for {age}s. Inspect the live monitor. " + info
+    if pulse.get("error"):
+        return f"ATTENTION: monitor sweep failed ({pulse['error']}). " + info
+    if not pulse.get("success"):
+        return info + " · waiting for first successful sweep"
+    return info + f" · last successful sweep {max(0, age)}s ago"
+
+
+def restart_monitor(folder, session):
+    """Ask a verified child to exit between sweeps. Never signal a PID or touch agent panes."""
+    path = private_dir(folder)
+    with lifecycle(folder, blocking=False):
+        team = session_key(folder, session)
+        config = settings(path, team)
+        if not path.exists() or config["mode"] == "off":
+            raise ValueError("Monitoring is disabled. No replacement requested.")
+        with locked(path, timeout=2):
+            record = read(path / "supervisor.json")
+            pulse = read(path / "heartbeat.json")
+            if not active_child(path, team, record, pulse):
+                raise ValueError("No compatible supervised monitor. Check -l before a fresh team start.")
+            if stale(record, pulse, config):
+                raise ValueError("Stale heartbeat with a live lock. Inspect before replacement.")
+            if pulse.get("managed") != bool(managed_inbox(folder, session)):
+                raise ValueError("Coordination mode changed. Inspect the team before replacement.")
+            state = read(path / "state.json")
+            if state.get("team") != team or state.get("watchdog_version") != 1:
+                raise ValueError("Incompatible or unsampled monitoring state. Inspect -l.")
+            old = record["instance"]
+            previous = read(path / "restart.json")
+            if previous.get("team") == team and previous["expires"] > time.time() and (
+                    previous["instance"] == old or not pulse.get("success")):
+                raise ValueError("Monitor replacement already pending.")
+            ticket = secrets.token_hex(16)
+            write(path / "restart.json", dict(team=team, instance=old, ticket=ticket,
+                                              expires=time.time() + REPLACE_TIMEOUT))
+        print("Requested monitor exit at the next poll boundary.", flush=True)
+        deadline = time.monotonic() + REPLACE_TIMEOUT
+        while time.monotonic() < deadline:
+            record = read(path / "supervisor.json")
+            if not supervised(path, team, record) or record.get("parent") != pulse["parent"]:
+                raise ValueError("Supervisor changed during replacement. Inspect -l.")
+            if record.get("instance") != old:
+                if record.get("replacement") != ticket:
+                    raise ValueError("Unexpected monitor change. Inspect -l.")
+                current = read(path / "heartbeat.json")
+                if active_child(path, team, record, current):
+                    if current.get("error"):
+                        raise ValueError(f"Replacement sweep failed ({current['error']}). Inspect -l.")
+                    if current.get("success") and session_key(folder, session) == team:
+                        print("Monitor replaced. Verified a successful sweep on the same team.")
+                        return
+            time.sleep(.1)
+        raise ValueError("Monitor replacement unverified before timeout. Inspect -l. No process was killed.")
 
 
 def display(folder, session):
@@ -206,15 +362,15 @@ def display(folder, session):
         return
     private_dir(folder)
     team = session_key(folder, session)
-    with locked(path):
-        config = settings(path, team)
-        print(description(config))
-        if config["mode"] == "off":
-            return
-        if not running(path):
-            print("  Monitor stopped. Reopen the feature to restart.")
-            return
-        state = read(path / "state.json")
+    # Atomic files keep -l available even if a frozen monitor holds the state lock.
+    config = settings(path, team)
+    print(description(config))
+    if config["mode"] == "off":
+        return
+    print(" ", monitor_health(path, team, config))
+    if not running(path):
+        return
+    state = read(path / "state.json")
     if (state.get("team") != team
             or time.time() - state.get("poll", 0) > 2 * config["interval"] + 15):
         print("  Waiting for monitor data. Reopen the feature to restart a stopped monitor.")
@@ -734,6 +890,7 @@ def poll(folder, session, team, config, inbox=None):
         roster = {a["role"]: (k, a) for k, a in agents.items()}
         if len(roster) == len(agents):
             watchdog(folder, session, team, roster, managed=False)
+    return True
 
 
 def watch_snapshot(folder, team, agents, managed, state, policy, waits=None, tracking=None):
@@ -842,7 +999,7 @@ def watchdog(folder, session, team, agents, *, managed, mode="automatic"):
         report["issues"].append("Waiting for context monitoring.")
         return report
     due = {}
-    with locked(path):
+    with locked(path, timeout=2 if mode != "automatic" else None):
         config = settings(path, team)
         if config["mode"] not in ("assist", "auto"):
             report["health"] = "DISABLED"
@@ -964,12 +1121,71 @@ def watchdog(folder, session, team, agents, *, managed, mode="automatic"):
     return report
 
 
-def monitor(folder, session, team, fd):
-    os.umask(0o077)
-    os.fstat(fd)
+def supervise(folder, session, team, fd, parent):
+    """Only a reaped child can be replaced. The parent never owns a sending loop."""
     path = private_dir(folder)
     original = path.stat()
+    status = path / "supervisor.json"
+    old = read(status)
+    history = old.get("restarts", []) if old.get("team") == team else []
+    record = dict(version=MONITOR_VERSION, team=team, parent=os.getpid(), parent_fd=parent,
+                  restarts=history, replacement=None)
+    while True:
+        with lifecycle(folder):
+            if (path.is_symlink() or not os.path.samestat(original, path.stat())
+                    or not os.path.samestat(os.fstat(parent), (path / "supervisor.lock").stat())
+                    or settings(path, team)["mode"] == "off" or session_key(folder, session) != team):
+                return
+            if fd is None:
+                fd = monitor_lock(path)
+                if fd is None:
+                    raise ValueError("Another sender holds the monitor lock")
+            try:
+                if (not os.path.samestat(os.fstat(fd), (path / "monitor.lock").stat())
+                        or (path / "monitor.lock").read_text() != team):
+                    raise ValueError("Monitor lock changed")
+                instance = secrets.token_hex(16)
+                child = sp.Popen([sys.executable, "-I", "-B", str(Path(__file__).resolve()),
+                                  str(folder), session, team, str(fd), "monitor", instance],
+                                 pass_fds=(fd,))
+            finally:
+                os.close(fd)
+            record.update(instance=instance, child=child.pid, child_fd=fd, started=time.time(),
+                          status="running")
+            write(status, record)
+            fd = None
+        code = child.wait()
+        if not path.exists() or path.is_symlink() or not os.path.samestat(original, path.stat()):
+            return
+        if settings(path, team)["mode"] == "off" or session_key(folder, session) != team:
+            return
+        record.update(exit=code, replacement=None)
+        if code == REPLACE:
+            pulse = read(path / "heartbeat.json")
+            if pulse.get("instance") == instance and pulse.get("accepted"):
+                record["replacement"] = pulse["accepted"]
+                continue
+        now = time.time()
+        history = recent_restarts(record, now)
+        if len(history) >= len(BACKOFF):
+            record.update(status="exhausted", restarts=history)
+            write(status, record)
+            return
+        delay = BACKOFF[len(history)]
+        record.update(status="backoff", restarts=history + [now], delay=delay)
+        write(status, record)
+        time.sleep(delay)
+
+
+def monitor(folder, session, team, fd, instance):
+    os.umask(0o077)
+    path = private_dir(folder)
+    original = path.stat()
+    pulse = dict(version=MONITOR_VERSION, team=team, parent=os.getppid(), instance=instance,
+                 pid=os.getpid(), fd=fd, attempt=None, success=None, error=None)
+    heartbeat = path / "heartbeat.json"
     inbox = managed_inbox(folder, session)
+    pulse["managed"] = bool(inbox)
     last_config, due = None, 0
     while path.exists() and not path.is_symlink() and os.path.samestat(original, path.stat()):
         try:
@@ -978,14 +1194,30 @@ def monitor(folder, session, team, fd):
                 return
         except ERRORS:
             return
+        if not os.path.samestat(os.fstat(fd), (path / "monitor.lock").stat()):
+            return
+        request = read(path / "restart.json")
+        if (request.get("team") == team and request.get("instance") == instance
+                and request.get("expires", 0) > time.time()
+                and active_child(path, team, read(path / "supervisor.json"), pulse)):
+            pulse["accepted"] = request["ticket"]
+            write(heartbeat, pulse)
+            return REPLACE
         if config != last_config or time.monotonic() >= due:
+            pulse["attempt"] = time.time()
+            write(heartbeat, pulse)
             try:
-                poll(folder, session, team, config, inbox)
+                if not poll(folder, session, team, config, inbox):
+                    last_config = None
+                    continue
+                pulse.update(success=time.time(), error=None)
             except ERRORS as error:
+                pulse.update(error=type(error).__name__)
                 with locked(path):
                     state = read(path / "state.json")
-                    state.update(error=type(error).__name__, poll=time.time())
+                    state.update(error=pulse["error"])
                     write(path / "state.json", state)
+            write(heartbeat, pulse)
             last_config = config
             due = time.monotonic() + config["interval"]
         time.sleep(1)
@@ -993,4 +1225,8 @@ def monitor(folder, session, team, fd):
 
 if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parent))
-    monitor(Path(sys.argv[1]), sys.argv[2], sys.argv[3], int(sys.argv[4]))
+    args = (Path(sys.argv[1]), sys.argv[2], sys.argv[3], int(sys.argv[4]))
+    if sys.argv[5] == "supervise":
+        supervise(*args, int(sys.argv[6]))
+    elif sys.argv[5] == "monitor":
+        sys.exit(monitor(*args, sys.argv[6]))
