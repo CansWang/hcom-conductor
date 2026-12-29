@@ -1415,7 +1415,8 @@ def reviewer_window(session, role, root, config, yolo, command, common, agy_chec
         if yolo:
             flags.append("--dangerously-bypass-approvals-and-sandbox")
     option = "--append-system-prompt" if client == "claude" else "--hcom-system-prompt"
-    return new_window(session, role, root, *argv, *flags, option, common)
+    return new_window(session, role, root, *argv, *panel.model_args(config, "review_" + client),
+                      *flags, option, common)
 
 
 def stop_panes(session, *, replacing=False, yolo=None):
@@ -1594,7 +1595,7 @@ def replace_reviewer(folder, session, role, dry_run):
     if client == "agy":
         panel.validate_model(config["model"], [client])
     require(shutil.which("hcom"), "Missing HCOM launcher")
-    check = panel.preflight(dict(config, names=[client]), yolo)
+    check = panel.preflight(dict(config, names=[client]), yolo, replacement=True)
     print(f"{folder.name}: replace missing {role} ({client}) only. Permissions: {'YOLO' if yolo else 'default'}.")
     if before["request"]:
         print(f"Supersede request #{before['request']['event']}. Preserve evidence and repeat the round from scratch.")
@@ -1603,7 +1604,8 @@ def replace_reviewer(folder, session, role, dry_run):
         return
     require(input("Confirm no unrecorded jobs remain. Enter to replace or type no to cancel: ") == "", "Cancelled")
     require(shutil.which("hcom") and shutil.which(client), "Launch tools changed. Check PATH and retry.")
-    if check and panel.preflight(dict(config, names=[client]), yolo) != check:
+    if (check or "review_" + client in config.get("pins", {})) and (
+            panel.preflight(dict(config, names=[client]), yolo, replacement=True) != check):
         panel.refuse_agy("Reviewer executable changed. Retry replacement.")
     root = folder.parent.parent
     with directory_lock(folder):
@@ -1968,6 +1970,9 @@ def main():
     selection.add_argument("--panel", action="store_true", help="Neon chair with Codex and independent Claude")
     selection.add_argument("--reviewers", help="comma-separated reviewers (agy,codex,claude), chair first")
     parser.add_argument("--agy-model", help="direct Gemini model ID from agy models")
+    parser.add_argument("--role-model", nargs=4, action="append", default=[],
+                        metavar=("ROLE", "FAMILY", "VERSION", "EFFORT"),
+                        help="pin lead, worker, review_claude, review_codex or review_agy (repeat per role)")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--phase-status", action="store_true", help="show closure, outstanding work and adoption preview")
     mode.add_argument("--proposals", nargs="?", const="", metavar="ID", help="read saved follow-ups")
@@ -2028,7 +2033,7 @@ def main():
     review_command = decision or args.record_review or args.reviews or args.check_reviews
     setting_reviews = args.plan_reviews is not None or args.final_reviews is not None
     setting_context = any(v is not None for v in (args.context, args.prepare_threshold, args.context_interval))
-    select_panel = args.panel or args.reviewers is not None or args.agy_model is not None
+    select_panel = bool(args.role_model) or args.panel or args.reviewers is not None or args.agy_model is not None
     phase_command = (args.phase_status or args.proposals is not None or args.record_proposal
                      or args.close_phase or args.adopt_phase or args.resume_phase is not None
                      or args.end_unreviewed is not None or args.start_proposal is not None)
@@ -2245,7 +2250,8 @@ def main():
             parser.error("Start from an interactive terminal or use --init")
         bootstrap(root)
         with directory_lock(local):
-            config = panel.config(folder, args)
+            requested_config = panel.config(folder, args)
+            config = requested_config.copy()
             snapshot = launch_defaults(folder, config)
             ctx.check_file(folder / "launch.json")
         if config["names"] != ["codex"] and config["options"].get("coordination") == "legacy":
@@ -2282,7 +2288,7 @@ def main():
         with directory_lock(local):
             new = not folder.exists() or (folder.is_dir() and not folder.is_symlink()
                                            and {p.name for p in folder.iterdir()} == {"team.toml"})
-            if fresh and (panel.config(folder, args) != config or launch_defaults(folder, config) != snapshot):
+            if fresh and (panel.config(folder, args) != requested_config or launch_defaults(folder, config) != snapshot):
                 parser.error("Team settings changed during launch. Retry.")
             captured = None
             if args.prior:
@@ -2378,6 +2384,9 @@ def main():
         if args.list:
             print("Team permissions:", "YOLO" if yolo else "default")
             print(worker_usage(folder, session)[2])
+            for role, spec in config.get("models", {}).items():
+                print(f"  {role}: {spec['family']} {spec['version']} -> {config['pins'][role]} "
+                      f"(effort {spec['effort']}, pinned at launch)")
             if config.get("files"):
                 print("Launch profile:", " + ".join(config["files"]))
             if is_panel or config["sources"]:
@@ -2422,6 +2431,8 @@ def main():
     if args.worker:
         if not active:
             sys.exit("Start the lead and reviewer first")
+        if "worker" in config.get("models", {}):
+            panel.pin_models(config, ["worker"])
         task, raw_path = args.worker
         task = identifier(task)
         tree = Path(raw_path).resolve(strict=True)
@@ -2444,6 +2455,8 @@ def main():
         lock.mkdir(mode=0o700, parents=True, exist_ok=True)
         with directory_lock(lock), directory_lock(folder):
             phases.guard(folder)
+            if config != panel.live(session):
+                sys.exit("Team model settings changed before dispatch. Inspect the team.")
             heads = [git_at(repo, "rev-parse", "HEAD") for repo in (root, tree)]
             status = check_reviews(folder, review_counts(folder)[0], "plan", tree)
             prompt += (f" Plan status {status}. Recheck {command} --check-reviews plan from "
@@ -2464,7 +2477,7 @@ def main():
                 mid = inbox.assignment(folder, session, name, tree, revision, prompt)
                 prompt += f" Claim launch assignment {mid} before starting and complete it after durable delivery."
             pane = new_window(session, name, tree, "claude", "--run-here", "--tag", "work",
-                          *claude_args, "--hcom-prompt", prompt)
+                          *panel.model_args(config, "worker"), *claude_args, "--hcom-prompt", prompt)
             if managed:
                 inbox.bind_worker(folder, mid, pane)
             sp.run(["tmux", "set-option", "-p", "-t", pane, "@hco_task", task], check=True)
@@ -2518,20 +2531,21 @@ def main():
                 sys.exit("Prior selection changed during launch. Retry.")
             if managed != inbox.configure(folder, None):
                 sys.exit("Coordination changed during startup. Retry.")
-            if config != panel.config(folder, args) or snapshot != launch_defaults(folder, config):
+            if requested_config != panel.config(folder, args) or snapshot != launch_defaults(folder, config):
                 sys.exit("Team settings changed during launch. Retry.")
             if sp.run(["tmux", "has-session", "-t", target], stderr=sp.DEVNULL).returncode == 0:
                 sys.exit("Team started concurrently. Reattach instead.")
             if agy_check and panel.verify_agy() != agy_check:
                 panel.refuse_agy("The executable or version changed after the latest release check.")
             panel.setup(folder, config, managed, review_history(folder))
-            live_config = {k: config[k] for k in ("names", "model", "sources", "files")}
+            live_config = {k: config[k] for k in ("names", "model", "sources", "files", "models", "pins")}
             if args.no_yolo or args.yolo or (config["default_yolo"] and not yolo):
                 live_config["sources"] = dict(config["sources"], yolo="command")
             sp.run(["tmux", "new-session", "-d", "-s", session, "-n", "dashboard", "-c", root,
                     "-e", f"HCOM_DIR={bus}", "-e", "HCOM_AUTO_TRUST_WORKSPACE=0",
                     "-e", "HCO_COORDINATION=" + (inbox.PANEL_VERSION if is_panel else inbox.VERSION if managed else "legacy"),
                     "-e", "HCO_PANEL=" + json.dumps(live_config, separators=(",", ":")),
+                    "-e", "HCO_MODEL_LOCK=" + panel.model_lock(live_config),
                     "-e", "HCO_PERMISSION_MODE=" + ("yolo" if yolo else "default"),
                     "-e", f"PATH={os.environ['PATH']}", shlex.quote(hcom)], check=True)
             if snapshot:
@@ -2544,7 +2558,7 @@ def main():
         for role in roles:
             reviewer_window(session, role, root, config, yolo, command, common, agy_check)
         new_window(session, "lead", root, "claude", "--run-here", "--tag", "lead",
-               *claude_args, "--append-system-prompt", lead, *initial)
+               *panel.model_args(config, "lead"), *claude_args, "--append-system-prompt", lead, *initial)
         if briefing:
             pending.unlink(missing_ok=True)
         sp.run(["tmux", "select-window", "-t", session + ":lead"], check=True)

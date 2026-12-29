@@ -41,6 +41,8 @@ hco demo --reviewers agy            # Gemini alone
 
 With no saved selection or flags, HCO starts a single Codex reviewer. A [TOML profile](../README.md#launch-profiles) can save reviewers, chair and model. The first seat in an explicit roster chairs. The chair always occupies `review`. A non-chair reviewer uses `review-<client>`. Reconnecting keeps the live roster. For an existing stopped legacy feature, explicitly select `--coordination managed --panel` on a fresh launch.
 
+[Pin models by role](../README.md#pin-models-by-role) with `models.review_agy`, `models.review_codex` and `models.review_claude` in your launch profile. For example, moving Codex into the chair keeps its Codex model and effort. A replacement must use the original selection. Check the launch settings with `hco demo -l`. The implementation lead and workers have separate settings.
+
 If the roster includes Gemini, HCO [checks the latest stable Antigravity CLI release](../README.md#gemini-through-antigravity) and the selected model. An unavailable or unverified client stops startup. The same rule applies in YOLO mode.
 
 ## Inside one round

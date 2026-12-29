@@ -8,6 +8,8 @@ For a [review panel](PROTOCOL.md#review-panel) on a fresh managed feature, use `
 
 For the default three-reviewer panel, Gemini chairs, Codex reviews and a separate Claude session reviews independently. Use `agy models` to check availability and `--agy-model` to select a direct model. Use `--reviewers codex,agy` for a two-person panel chaired by Codex or `--reviewers codex,claude` to omit Gemini. Reconnecting keeps the existing roster. Use `hco my-feature -v agy` to visit Gemini and `hco my-feature --panel-action status` to inspect the round. The review chair sends one linked summary. The full recommendation and dissent live in `reviews/panel/<stage>/<request-event>/CRITIQUE.md` inside the feature folder.
 
+To pin a role on a fresh launch, set `family`, `version` and `effort` as strings in `[models.worker]`, `[models.lead]`, `[models.review_claude]`, `[models.review_codex]` or `[models.review_agy]`. For example, `hco my-feature --role-model worker opus 5.6 high` pins later workers for this team. Use `hco my-feature -l` to see the resolved choices. Even `latest` stays fixed until the next fresh team.
+
 To select a different profile on a fresh start, save a private file such as `.hcom-local/heavy.toml` and run `hco my-feature --config heavy.toml`. This loads only that file. Flags win in either order, so `-j 2 --config heavy.toml` and `--config heavy.toml -j 2` both give this run two worker slots. The same applies to review counts, context settings and reviewer choices. Use `--no-yolo` for one run with normal permissions. Reconnect without `--config`.
 
 Use `hco -l` to list saved features and `hco -r` to choose a stopped feature for permanent deletion. After selecting the feature, press Enter twice to confirm or Ctrl+C to cancel.

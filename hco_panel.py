@@ -5,10 +5,12 @@ import hashlib
 import json
 import os
 import re
+import selectors
 import shutil
 import stat
 import subprocess as sp
 import sys
+import time
 
 import hco_context as ctx
 import hco_inbox as inbox
@@ -59,6 +61,140 @@ def tag(role):
     return role.replace("review-", "r")
 
 
+MODEL_CLIENTS = {"lead": "claude", "worker": "claude", **{"review_" + c: c for c in CLIENTS}}
+MODEL_FIELDS = ("family", "version", "effort")
+
+
+def validate_spec(role, spec):
+    require(role in MODEL_CLIENTS, f"Unknown model role {role}. Choose from {', '.join(MODEL_CLIENTS)}")
+    require(isinstance(spec, dict) and spec.keys() == set(MODEL_FIELDS)
+            and all(isinstance(x, str) for x in spec.values()),
+            f"models.{role} needs family, version and effort as strings")
+    family, version, effort = (spec[k] for k in MODEL_FIELDS)
+    pattern = {"claude": r"[a-z][a-z0-9]*", "codex": r"gpt(?:-[a-z0-9]+)*",
+               "agy": r"gemini(?:-[a-z0-9]+)*"}[MODEL_CLIENTS[role]]
+    require(re.fullmatch(pattern, family) and len(family) <= 64
+            and re.fullmatch(r"latest|[0-9]{1,4}(?:\.[0-9]{1,4}){0,2}", version)
+            and re.fullmatch(r"[a-z][a-z0-9]{0,23}", effort),
+            f"Invalid models.{role} family, version or effort")
+    require("orchestrator" not in family, "Choose a direct Gemini family")
+
+
+def catalog_reply(client):
+    """Read only initialization metadata. Never send a prompt or echo client output."""
+    if client == "claude":
+        argv = ["claude", "-p", "--safe-mode", "--no-session-persistence", "--verbose",
+                "--input-format", "stream-json", "--output-format", "stream-json"]
+        requests = [dict(type="control_request", request_id="hco", request=dict(subtype="initialize"))]
+    else:
+        argv = ["codex", "app-server"]
+        requests = [dict(id=1, method="initialize", params=dict(clientInfo=dict(name="hco", version="1"))),
+                    dict(method="initialized"), dict(id=2, method="model/list", params=dict(includeHidden=False))]
+    # The Codex server can discard outstanding requests on EOF. Keep stdin open until the reply.
+    deadline = time.monotonic() + 15
+    with sp.Popen(argv, stdin=sp.PIPE, stdout=sp.PIPE, stderr=sp.DEVNULL) as proc:
+        try:
+            for message in requests:
+                proc.stdin.write(json.dumps(message).encode() + b"\n")
+            proc.stdin.flush()
+            buffer = b""
+            remaining = 4 * 1024 * 1024
+            with selectors.DefaultSelector() as selector:
+                selector.register(proc.stdout, selectors.EVENT_READ)
+                while remaining and selector.select(max(0, deadline - time.monotonic())):
+                    chunk = os.read(proc.stdout.fileno(), min(65536, remaining))
+                    if not chunk:
+                        break
+                    remaining -= len(chunk)
+                    lines = (buffer + chunk).split(b"\n")
+                    buffer = lines.pop()
+                    for line in lines:
+                        reply = json.loads(line)
+                        if client == "claude" and reply.get("type") == "control_response":
+                            response = reply["response"]
+                            if response["request_id"] == "hco":
+                                return response["response"]["models"]
+                        if client == "codex" and reply.get("id") == 2:
+                            result = reply["result"]
+                            require(not result.get("nextCursor"), "Incomplete model catalog")
+                            return result["data"]
+        finally:
+            try:
+                proc.stdin.close()
+                proc.wait(timeout=1)
+            except (OSError, sp.TimeoutExpired):
+                proc.kill()
+    raise ValueError("Missing model list")
+
+
+def catalog(client):
+    try:
+        rows = catalog_reply(client)
+        require(isinstance(rows, list), "Invalid catalog")
+        if client == "claude":
+            return {row["resolvedModel"]: row["supportedEffortLevels"] for row in rows
+                    if isinstance(row.get("resolvedModel"), str) and isinstance(row.get("supportedEffortLevels"), list)}
+        return {row["model"]: [level["reasoningEffort"] for level in row["supportedReasoningEfforts"]]
+                for row in rows if not row.get("hidden") and isinstance(row.get("model"), str)}
+    except (OSError, ValueError, TypeError, AttributeError, KeyError, sp.SubprocessError, RecursionError):
+        raise ValueError(f"WARNING: cannot verify {client} models and effort. Check sign-in and CLI version.") from None
+
+
+def resolve_model(role, spec, choices, frozen=None):
+    """Match complete catalog IDs. Rechecks of latest must retain the original selection."""
+    validate_spec(role, spec)
+    family, version, effort = (spec[k] for k in MODEL_FIELDS)
+    client = MODEL_CLIENTS[role]
+    if client == "claude":
+        prefix, suffix, sep = f"claude-{family}-", "", "-"
+    else:
+        brand, dash, variant = family.partition("-")
+        prefix, suffix, sep = brand + "-", dash + variant, "."
+        if client == "agy":
+            suffix += "-" + effort
+    numeric = r"([0-9]{1,4}(?:" + re.escape(sep) + r"[0-9]{1,4}){0,2})"
+    matches = []
+    for model, levels in choices.items():
+        match = re.fullmatch(re.escape(prefix) + numeric + re.escape(suffix), model)
+        if match and (frozen is None or frozen == model):
+            number = match[1].split(sep)
+            if version in ("latest", ".".join(number)):
+                matches.append((tuple(map(int, number)), model, levels))
+    require(matches, f"WARNING: {role} {frozen or family + ' ' + version} unavailable for {client} ({effort}). "
+            "Check the client model list. Refusing launch.")
+    _, model, levels = max(matches)
+    require(client == "agy" or effort in levels,
+            f"WARNING: {role} {model} does not support effort {effort}. Refusing launch.")
+    if client == "agy":
+        validate_model(model, ["agy"])
+    return model
+
+
+def pin_models(config, roles, agy_models=None):
+    catalogs = {"agy": agy_models}
+    pins = config.setdefault("pins", {})
+    for role in roles:
+        spec = config.get("models", {}).get(role)
+        if spec is None:
+            continue
+        client = MODEL_CLIENTS[role]
+        if client not in catalogs:
+            catalogs[client] = catalog(client)
+        pins[role] = resolve_model(role, spec, catalogs[client], pins.get(role))
+        if client == "agy":
+            config["model"] = pins[role]
+
+
+def model_args(config, role):
+    if role not in config.get("models", {}):
+        return []
+    model = config["pins"][role]
+    effort = config["models"][role]["effort"]
+    if role == "review_codex":
+        return ["--model", model, "-c", "model_reasoning_effort=" + json.dumps(effort)]
+    return ["--model", model, "--effort", effort]
+
+
 def settings(path, *, required=False, fingerprints=None):
     if not path.is_symlink() and not path.exists():
         require(not required, f"Missing launch profile: {path}")
@@ -88,7 +224,7 @@ def settings(path, *, required=False, fingerprints=None):
             raise ValueError(f"{path}: {error}") from error
     require(type(data.get("version")) is int and data["version"] == 1, f"{path}: expected version = 1")
     unknown = data.keys() - {"version", "yolo", "review", "max_workers", "plan_reviews",
-                            "final_reviews", "coordination", "context"}
+                            "final_reviews", "coordination", "context", "models"}
     require(not unknown, f"{path}: unknown settings {unknown}")
     if "yolo" in data:
         require(type(data["yolo"]) is bool, f"{path}: yolo must be true or false")
@@ -110,6 +246,10 @@ def settings(path, *, required=False, fingerprints=None):
             if key in context:
                 require(type(context[key]) is int and 1 <= context[key] <= high,
                         f"{path}: context.{key} needs an integer from 1 to {high}")
+    if "models" in data:
+        require(isinstance(data["models"], dict), f"{path}: expected [models]")
+        for role, spec in data["models"].items():
+            validate_spec(role, spec)
     if "review" in data:
         review = data["review"]
         require(
@@ -122,6 +262,8 @@ def settings(path, *, required=False, fingerprints=None):
         require(chair in names, f"{path}: chair must be a reviewer")
         review["reviewers"] = [chair] + [n for n in names if n != chair]
         if "agy_model" in review:
+            require("review_agy" not in data.get("models", {}),
+                    f"{path}: choose either review.agy_model or models.review_agy")
             validate_model(review["agy_model"], names)
     return data
 
@@ -138,6 +280,7 @@ def validate_model(model, names):
 
 def config(folder, args):
     saved = {}
+    models = {}
     sources = {}
     files = []
     fingerprints = []
@@ -158,12 +301,19 @@ def config(folder, args):
             for key, value in values.items():
                 if key == "version":
                     continue
-                if key == "context":
+                if key == "models":
+                    models.update(value)
+                    for role in value:
+                        sources["models." + role] = source
+                elif key == "context":
                     for field, item in value.items():
                         name = {"mode": "context", "interval": "context_interval"}.get(field, field)
                         saved[name] = item
                         sources[name] = source
                 else:
+                    if key == "review" and "agy_model" in value:
+                        models.pop("review_agy", None)
+                        sources.pop("models.review_agy", None)
                     saved[key] = value
                     sources[key] = source
     review = saved.get("review", {})
@@ -177,8 +327,23 @@ def config(folder, args):
             sources.pop("model", None)
     names = review.get("reviewers", ["codex"])
     seats(names)
+    active = {"lead", "worker", *("review_" + name for name in names)}
+    for role in models.keys() - active:
+        del models[role]
+        sources.pop("models." + role, None)
+    overrides = set()
+    for role, *values in args.role_model:
+        spec = dict(zip(MODEL_FIELDS, values))
+        validate_spec(role, spec)
+        require(role in active and role not in overrides, f"Inactive or repeated model override for {role}")
+        overrides.add(role)
+        models[role] = spec
+        sources["models." + role] = "command"
     model = review.get("agy_model", NEON if "agy" in names else None)
     if args.agy_model is not None:
+        require("review_agy" not in overrides, "Choose --agy-model or --role-model review_agy")
+        models.pop("review_agy", None)
+        sources.pop("models.review_agy", None)
         model = args.agy_model
         sources["model"] = "command"
     if model is not None:
@@ -192,7 +357,7 @@ def config(folder, args):
         elif key in saved:
             options[key] = saved[key]
     options.update({key: saved[key] for key in ctx.WATCH if key in saved})
-    return dict(names=names, model=model, default_yolo=saved.get("yolo", False),
+    return dict(names=names, model=model, models=models, default_yolo=saved.get("yolo", False),
                 sources=sources, files=files, options=options, fingerprints=fingerprints)
 
 
@@ -287,7 +452,7 @@ def latest_agy():
     return tuple(map(int, match.groups()))
 
 
-def preflight(config, yolo):
+def preflight(config, yolo, *, replacement=False):
     if "agy" in config["names"]:
         identity, installed = verify_agy()
         latest = latest_agy()
@@ -295,7 +460,11 @@ def preflight(config, yolo):
             refuse_agy(f"Installed {'.'.join(map(str, installed))}, latest stable {'.'.join(map(str, latest))}.")
     for name in config["names"]:
         require(shutil.which(name), f"Missing reviewer executable: {name}")
+    roles = ["review_" + client for client in config["names"]]
+    if not replacement:
+        roles.extend(["lead", "worker"])
     if "agy" not in config["names"]:
+        pin_models(config, roles)
         return
     help_text = sp.check_output(["agy", "--help"], text=True, stderr=sp.STDOUT, timeout=12)
     require(
@@ -307,11 +476,21 @@ def preflight(config, yolo):
         "HCOM Antigravity adapter unavailable",
     )
     listing = sp.check_output(["agy", "models"], text=True, timeout=20)
+    choices = {line.split()[0]: [] for line in listing.splitlines() if line.strip()}
+    pin_models(config, roles, choices)
     require(
-        config["model"] in {line.split()[0] for line in listing.splitlines() if line.strip()},
+        config["model"] in choices,
         f"Model {config['model']} unavailable. Check agy models or sign in.",
     )
     return identity, installed
+
+
+def model_lock(config):
+    # Detect accidental loss or drift of either the frozen ID or the effort during a session.
+    if not config.get("pins"):
+        return ""
+    payload = [config["models"], config["pins"]]
+    return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
 
 
 def live(session):
@@ -322,10 +501,22 @@ def live(session):
         timeout=5,
     )
     value = result.stdout.strip().partition("=")[2]
-    if not value:
-        return dict(names=["codex"], model=None, sources={})
-    data = json.loads(value)
+    data = json.loads(value) if value else dict(names=["codex"], model=None, sources={})
+    require(isinstance(data, dict), "Invalid live panel settings")
+    lock = sp.run(["tmux", "show-environment", "-t", "=" + session, "HCO_MODEL_LOCK"],
+                  text=True, capture_output=True, timeout=5).stdout.strip().partition("=")[2]
     seats(data["names"])
+    models, pins = data.get("models", {}), data.get("pins", {})
+    require(isinstance(models, dict) and isinstance(pins, dict) and pins.keys() == models.keys(),
+            "Missing or inconsistent live model pins. Inspect team before launch.")
+    require(model_lock(data) == lock, "Live model settings changed or missing. Inspect team before launch.")
+    for role, model in pins.items():
+        spec = models[role]
+        validate_spec(role, spec)
+        require(isinstance(model, str), "Invalid live model ID")
+        resolve_model(role, spec, {model: [spec["effort"]]})
+        if role == "review_agy":
+            require(model == data["model"], "Gemini pin changed")
     return data
 
 

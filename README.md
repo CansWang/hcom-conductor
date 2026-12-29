@@ -4,7 +4,7 @@
 
 Run `hco demo` to open a team that waits for your first task. You can talk to any agent directly. [HCOM](https://github.com/aannoo/hcom) carries messages between agents, and **tmux** keeps their terminal windows running when you disconnect.
 
-[Install](#one-line-install) · [Try it](#try-it-in-a-repository) · [Gemini and review panels](#review-panels-and-saved-teams) · [Panel guide](docs/review-panel.md) · [Launch profiles](#launch-profiles) · [Common commands](#common-commands) · [Saved features](#list-and-remove-saved-features) · [Planning recovery](#resolve-a-blocked-plan) · [Final review recovery](#resolve-a-blocked-final-review) · [Browse reviews](#read-the-review-history)
+[Install](#one-line-install) · [Try it](#try-it-in-a-repository) · [Gemini and review panels](#review-panels-and-saved-teams) · [Panel guide](docs/review-panel.md) · [Launch profiles](#launch-profiles) · [Model pins](#pin-models-by-role) · [Common commands](#common-commands) · [Saved features](#list-and-remove-saved-features) · [Planning recovery](#resolve-a-blocked-plan) · [Final review recovery](#resolve-a-blocked-final-review) · [Browse reviews](#read-the-review-history)
 
 ```mermaid
 sequenceDiagram
@@ -218,6 +218,7 @@ The next fresh launch with `heavy.toml` gets six slots again. Use `hco demo -l` 
 | `context.interval` | `--context-interval` | 1–3600 seconds |
 | `coordination` | `--coordination` | `managed` or `legacy` |
 | `review.reviewers`, `review.chair` | `--reviewers` or `--panel` | First command-line seat chairs. A configured Gemini model applies while `agy` remains on the panel |
+| `models.ROLE` | `--role-model ROLE FAMILY VERSION EFFORT` | [Pin a role](#pin-models-by-role) at fresh launch |
 | `review.agy_model` | `--agy-model` | Direct model from `agy models` |
 | `yolo` | `--yolo` or `--no-yolo` | Boolean. A saved true still asks twice with `--yolo`. Answer no at either prompt to start normally |
 
@@ -226,6 +227,55 @@ The next fresh launch with `heavy.toml` gets six slots again. Use `hco demo -l` 
 **What persists?** On a profile launch, worker limits, review counts and context options, including command-line overrides, apply to that run. HCO keeps a private `launch.json` for the team and retains its review requirements for inspection after shutdown. Fresh launches use the saved baseline again. To change persistent values, use `--init` with explicit flags, or update the worker cap or context settings live. Launches without any TOML file retain their existing persistence rules. No command rewrites your TOML.
 
 A new feature can take coordination from the profile. Changing an existing feature's coordination is a durable migration that requires an explicit `--coordination` choice on a fresh start. Keep tasks, review decisions, worker launches, shutdown and removal as explicit commands. Use `--config` only to start a team.
+
+### Pin models by role
+
+**TL;DR** Set a model family, version and effort for each role you want to control. To keep workers on Opus 5.6 even when your Claude Code default changes, use just the worker table below in your existing card. For a full example, save this as `.hcom-local/pinned.toml` with permissions `600`.
+
+```toml
+version = 1
+
+[review]
+reviewers = ["agy", "codex", "claude"]
+
+[models.lead]
+family = "opus"
+version = "5.6"
+effort = "xhigh"
+
+[models.worker]
+family = "opus"
+version = "5.6"
+effort = "high"
+
+[models.review_claude]
+family = "sonnet"
+version = "latest"
+effort = "high"
+
+[models.review_codex]
+family = "gpt-astra"
+version = "6.3"
+effort = "high"
+
+[models.review_agy]
+family = "gemini-neon"
+version = "4"
+effort = "xhigh"
+```
+
+```bash
+hco demo --config pinned.toml
+hco demo -l
+# On another fresh launch, override just the worker for this run.
+hco next --role-model worker sonnet latest medium --config pinned.toml
+```
+
+**How selection works.** Versions are quoted strings. An exact version must be listed. `"latest"` selects the highest numeric version in that family at fresh startup. HCO uses the installed Claude and Codex clients' model lists without sending a coding prompt. For Gemini, HCO first checks the Antigravity release and then matches the complete ID in `agy models`, including the effort suffix. In this example the IDs include `claude-opus-5-6`, `gpt-6.3-astra` and `gemini-4-neon-xhigh`. Availability depends on your client. These checks cannot guarantee account access, remaining quota or service availability.
+
+**What stays fixed.** The team saves the exact IDs and efforts in its tmux session. Use `-l` to see the launch choices. Later worker launches and reviewer replacements recheck the original model, even for `latest`. HCO refuses unavailable combinations and inconsistent saved pins. Changing the card or reconnecting leaves a running team alone. The display shows launch settings and cannot detect a manual model switch inside a client.
+
+**Precedence.** A feature card can replace one complete role table and inherit the rest. A named card stands alone. Repeat `--role-model ROLE FAMILY VERSION EFFORT` once per override, before or after `--config`. A reviewer setting follows its client even when that reviewer chairs. Saved settings for absent reviewers are dormant. A command-line override must target an active role. Omitted roles keep the existing client defaults or the usual Gemini selection. Use either `review.agy_model` or `models.review_agy` per file. The existing `--agy-model` flag overrides a saved Gemini pin. Choose only one Gemini override per command.
 
 ## Common commands
 
