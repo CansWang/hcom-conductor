@@ -1,0 +1,100 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 850" width="1000" height="850" role="img" aria-labelledby="title desc">
+  <title id="title">HCO review pipeline with the default three-reviewer panel</title>
+  <desc id="desc">HCO starts a Claude implementation lead and a panel chaired by Gemini Neon with Codex and another Claude session. The lead requests a critique of the plan before assigning workers, then a final critique of the integrated code. Each time the reviewers inspect independently, share checks and confirm one critique for the lead. Blockers return to the lead for correction or human review.</desc>
+  <style>
+    svg{color-scheme:light dark;--bg:#fbfcff;--ink:#17283e;--sub:#44586d;--rule:#c4d2df;--lead:#1357a1;--leadbg:#e8f2ff;--seat:#03695e;--seatbg:#e3f5ef;--warn:#914410;--warnbg:#fff1dc}
+    @media(prefers-color-scheme:dark){svg{--bg:#101a28;--ink:#f1f5fc;--sub:#bdd0df;--rule:#496079;--lead:#91c4ff;--leadbg:#152f4c;--seat:#79dfc7;--seatbg:#103630;--warn:#ffbe84;--warnbg:#382719}}
+    text{font:16px "DejaVu Sans",sans-serif;fill:var(--ink)}
+    .title{font-size:29px;font-weight:700}.label{font-size:14px;font-weight:700;letter-spacing:1.3px}
+    .strong{font-weight:700;font-size:18px}.sub{fill:var(--sub)}.small{font-size:15px}
+    .lead{fill:var(--lead)}.seat{fill:var(--seat)}.warn{fill:var(--warn)}
+    .paper{fill:var(--bg);stroke:var(--rule);stroke-width:1.5}
+    .gate{fill:var(--leadbg);stroke:var(--lead);stroke-width:1.5}
+    .panel{fill:var(--seatbg);stroke:var(--seat);stroke-width:1.5}
+    .flow,.out,.back,.fork{stroke-width:2;fill:none;stroke-linecap:round;stroke-linejoin:round}
+    .flow{stroke:var(--sub);marker-end:url(#down)}.out{stroke:var(--lead);marker-end:url(#send)}
+    .back{stroke:var(--seat);marker-end:url(#return)}.fork{stroke:var(--seat)}
+    .mono{font:16px "DejaVu Sans Mono",monospace}
+  </style>
+  <defs>
+    <marker id="down" orient="auto" markerWidth="7" markerHeight="8" refX="5" refY="4"><path d="M0 1L5 4 0 7" fill="none" stroke="var(--sub)"/></marker>
+    <marker id="send" orient="auto" markerWidth="7" markerHeight="8" refX="5" refY="4"><path d="M0 1L5 4 0 7" fill="none" stroke="var(--lead)"/></marker>
+    <marker id="return" orient="auto" markerWidth="7" markerHeight="8" refX="5" refY="4"><path d="M0 1L5 4 0 7" fill="none" stroke="var(--seat)"/></marker>
+    <g id="terminal">
+      <rect x="-37" y="0" width="74" height="46" rx="6" class="paper"/>
+      <path d="M-36 13H36" stroke="var(--rule)"/>
+      <path d="M-28 7h1m6 0h1m6 0h1M-25 22l7 6-7 6m13 0h13" class="fork"/>
+    </g>
+  </defs>
+  <rect width="1000" height="850" rx="18" fill="var(--bg)"/>
+  <text x="32" y="48" class="title">One panel reviews the plan and the code</text>
+  <text x="32" y="83" class="mono lead">hco demo --panel</text>
+  <text x="218" y="83" class="sub">HCO starts the lead and three reviewer sessions together.</text>
+  <path d="M32 106H968" stroke="var(--rule)"/>
+  <text x="32" y="141" class="label lead">IMPLEMENTATION PIPELINE</text>
+  <text x="485" y="141" class="label seat">SAME PANEL AT BOTH STAGES</text>
+
+  <rect x="32" y="160" width="308" height="82" rx="10" class="paper"/>
+  <text x="50" y="193" class="strong">Claude Code lead</text>
+  <text x="50" y="220" class="sub">Turns the request into PLAN.md</text>
+  <path d="M186 247V273" class="flow"/>
+  <rect x="32" y="280" width="308" height="100" rx="10" class="gate"/>
+  <text x="50" y="310" class="label lead">01   PLAN REVIEW</text>
+  <text x="50" y="338" class="strong">Is the plan ready?</text>
+  <text x="50" y="362" class="sub">Lead checks the plan too.</text>
+  <path d="M186 385V424" class="flow"/>
+  <text x="201" y="410" class="small sub">Authorized</text>
+  <rect x="32" y="431" width="308" height="102" rx="10" class="paper"/>
+  <text x="50" y="462" class="strong">Claude Code workers</text>
+  <text x="50" y="489" class="sub">Build independent tasks.</text>
+  <text x="50" y="513" class="sub">Lead integrates and tests.</text>
+  <path d="M186 538V564" class="flow"/>
+  <rect x="32" y="571" width="308" height="100" rx="10" class="gate"/>
+  <text x="50" y="601" class="label lead">02   FINAL REVIEW</text>
+  <text x="50" y="629" class="strong">Is the result ready?</text>
+  <text x="50" y="653" class="sub">Lead checks the same revision.</text>
+  <path d="M186 676V704" class="flow"/>
+  <rect x="32" y="711" width="308" height="58" rx="10" class="paper"/>
+  <text x="186" y="747" text-anchor="middle" class="strong">Lead reports the outcome</text>
+
+  <rect x="485" y="160" width="483" height="609" rx="14" class="panel"/>
+  <g text-anchor="middle">
+    <text x="726" y="195" class="strong seat">Independent first passes</text>
+    <text x="726" y="220" class="sub">One request from the lead to the chair</text>
+    <path d="M726 232V246M574 261V246H878V261M726 246V261" class="fork"/>
+    <use href="#terminal" x="574" y="269"/>
+    <use href="#terminal" x="726" y="269"/>
+    <use href="#terminal" x="878" y="269"/>
+    <text x="574" y="340" class="strong">Codex</text>
+    <text x="574" y="364" class="small sub">Reviewer</text>
+    <text x="726" y="340" class="strong seat">Gemini Neon</text>
+    <text x="726" y="364" class="small seat">Chair · agy</text>
+    <text x="878" y="340" class="strong">Claude Code</text>
+    <text x="878" y="364" class="small sub">Separate session</text>
+    <path d="M574 380V396H878V380M726 380V411" class="back"/>
+    <rect x="508" y="419" width="437" height="86" rx="9" class="paper"/>
+    <text x="726" y="449" class="strong">Chair splits the checks</text>
+    <text x="726" y="474" class="sub">All three investigate, compare evidence</text>
+    <text x="726" y="494" class="sub">and challenge findings.</text>
+    <path d="M726 512V535" class="back"/>
+    <rect x="508" y="543" width="437" height="111" rx="9" class="paper"/>
+    <text x="726" y="574" class="strong">One confirmed CRITIQUE.md</text>
+    <text x="726" y="602" class="sub">Verdict, fixes, verification and dissent</text>
+    <text x="726" y="629" class="sub">Every reviewer checks the report.</text>
+    <path d="M726 661V686" class="back"/>
+    <text x="726" y="716" class="strong seat">Chair sends one linked summary</text>
+    <text x="726" y="744" class="sub">The lead records one round.</text>
+
+    <text x="412" y="300" class="small lead">Plan</text>
+    <path d="M350 311H474" class="out"/>
+    <path d="M474 345H350" class="back"/>
+    <text x="412" y="369" class="small seat">Critique</text>
+    <text x="412" y="591" class="small lead">Code + tests</text>
+    <path d="M350 602H474" class="out"/>
+    <path d="M474 636H350" class="back"/>
+    <text x="412" y="660" class="small seat">Critique</text>
+  </g>
+  <rect x="32" y="790" width="936" height="41" rx="7" fill="var(--warnbg)"/>
+  <text x="50" y="816" class="warn" font-weight="bold">Blocked at either stage?</text>
+  <text x="261" y="816" class="warn">Fix and recheck. At the limit, the user can accept the risk, extend or pause.</text>
+</svg>

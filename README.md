@@ -4,7 +4,7 @@
 
 Run `hco demo` to open a team that waits for your first task. You can talk to any agent directly. [HCOM](https://github.com/aannoo/hcom) carries messages between agents, and **tmux** keeps their terminal windows running when you disconnect.
 
-[Install](#one-line-install) · [Try it](#try-it-in-a-repository) · [Gemini and review panels](#review-panels-and-saved-teams) · [Launch profiles](#launch-profiles) · [Common commands](#common-commands) · [Saved features](#list-and-remove-saved-features) · [Planning recovery](#resolve-a-blocked-plan) · [Final review recovery](#resolve-a-blocked-final-review) · [Browse reviews](#read-the-review-history)
+[Install](#one-line-install) · [Try it](#try-it-in-a-repository) · [Gemini and review panels](#review-panels-and-saved-teams) · [Panel guide](docs/review-panel.md) · [Launch profiles](#launch-profiles) · [Common commands](#common-commands) · [Saved features](#list-and-remove-saved-features) · [Planning recovery](#resolve-a-blocked-plan) · [Final review recovery](#resolve-a-blocked-final-review) · [Browse reviews](#read-the-review-history)
 
 ```mermaid
 sequenceDiagram
@@ -57,6 +57,29 @@ First launch creates a Git-ignored folder at `.hcom-local/demo/` for the plan, p
 
 **TL;DR** Run `hco demo --panel` for a fresh managed team with Gemini Neon as chair, Codex and a separate Claude reviewer. To make `hco demo` sufficient, save the settings below once. With no settings the single Codex reviewer remains the default.
 
+![The Claude lead sends a plan, then integrated code and tests, to the same Gemini, Codex and Claude panel. One joint critique comes back per round.](docs/review-pipeline.svg)
+
+[Open the pipeline diagram](docs/review-pipeline.svg) · [Read the full guide to panel roles, messages and decisions](docs/review-panel.md)
+
+### How HCO forms the team
+
+**TL;DR** HCO opens the reviewer sessions at launch. The first reviewer in a command-line roster chairs the panel. This example uses the default `--panel` roster.
+
+```mermaid
+flowchart TB
+    Start["hco demo --panel"] --> HCO["HCO checks coordination,<br/>the agy version and Gemini model"]
+    HCO --> Lead["Claude Code lead<br/>Owns implementation"]
+    HCO --> Chair["Gemini Neon via agy<br/>Chair and reviewer"]
+    HCO --> Codex["Codex<br/>Reviewer"]
+    HCO --> Claude["Claude Code<br/>Separate reviewer session"]
+    Lead -->|After plan clearance and authorization| Workers["Fresh Claude workers"]
+    Chair --> Joint["One confirmed CRITIQUE.md"]
+    Codex --> Joint
+    Claude --> Joint
+```
+
+The chair coordinates the three existing reviewers, including its own investigation. Workers join later and report to the implementation lead. Each review round returns one linked summary to that lead.
+
 ### Gemini through Antigravity
 
 **TL;DR** `agy` is the Antigravity command-line client. Install it and sign in separately if you want a Gemini reviewer. HCO uses the direct Gemini model you select. The default for an `agy` seat is `gemini-4-neon-xhigh`.
@@ -98,12 +121,6 @@ agy_model = "gemini-4-neon-xhigh"
 **When saved YOLO is on**, every fresh launch asks twice. Press Enter twice to enable it. Answer `no` or `n` at either prompt to start normally for this run. Use `hco demo --no-yolo` to skip both prompts and start normally. No answer changes the file. Reconnecting inherits the running team's permissions. See [permission effects](#optional-unattended-permissions).
 
 The feature file overrides the checkout settings. Each file needs `version = 1`. Omit the review table to inherit it, or replace the whole table. Launch flags override the roster and model for one run. Review your existing local protocol for conflicting role or round limits. HCO preserves local templates.
-
-```text
-Lead request  ->  independent drafts  ->  shared test assignments
-                                                |
-Lead response <-  one CRITIQUE.md     <-  proposals, dissent and confirmations
-```
 
 ### Follow a panel review
 
