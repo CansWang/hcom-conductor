@@ -1,6 +1,6 @@
 # HCO coordination reliability plan
 
-**TL;DR** Save every handoff before attempting delivery. Show who owes the next step, protect active work and recover only the unfinished step. Start with the two places where a crash can leave a review stuck. Stage 1 is implemented on the reliability branch. Remaining stages are proposed.
+**TL;DR** Save every handoff before attempting delivery. Show who owes the next step, protect active work and recover only the unfinished step. Start with the two places where a crash can leave a review stuck. The reliability branch implements the first two stages. Monitor supervision, stricter dispatch gates and reviewer replacement remain proposed. See the [offline comparison](../benchmarks/continuity/README.md#handoff-failure-drill).
 
 HCO is the conductor. HCOM carries messages between agents. A wake notice asks an agent to inspect saved work. A receipt links a message to a recorded HCOM event. Neither proves that the work is finished.
 
@@ -47,9 +47,9 @@ Saved obligation ──► reserved attempt ──► matching receipt ──►
 
 **TL;DR** Use one read-only dependency view for status, diagnosis and recovery. Give reminders only to the person who can actually move the work forward.
 
-Extend [`watch_targets()`](../hco_inbox.py), [`obligations()`](../hco_panel.py) and [`watch_snapshot()`](../hco_context.py). Derive the view from existing records rather than maintaining a second task list. Show the owner, expected evidence, dependency, last meaningful change, elapsed time and next safe action in `-l` and `--diagnose`.
+The current design uses [`watch_targets()`](../hco_inbox.py), [`obligations()`](../hco_panel.py) and [`watch_snapshot()`](../hco_context.py). Derive the view from existing records rather than maintaining a second task list. Show the owner, expected evidence, dependency, last meaningful change, elapsed time and next safe action in `-l` and `--diagnose`.
 
-| Evidence | Proposed behavior |
+| Evidence | Intended behavior |
 | --- | --- |
 | Panel wait, inbox prerequisite, worker report or explicit human decision pending | Follow the dependency to its owner. Explain legitimate waits. Treat an HCOM idle warning as a hint. |
 | New work during preparation | Queue it. Allow only verified continuations of work already underway. After compaction restore the checkpoint and reconcile jobs before resuming. |
@@ -57,6 +57,8 @@ Extend [`watch_targets()`](../hco_inbox.py), [`obligations()`](../hco_panel.py) 
 | Idle owner with an actionable obligation | Apply the existing safety checks, delay and reminder limit. Cancel stale notices on progress or ownership change. |
 | Dependency cycle, missing owner, failed prerequisite, history gap or conflicting evidence | Show the exact chain and request operator attention. Never infer success. |
 | Closing or closed phase | Preserve closure rules. Surface unresolved evidence without starting work or reopening the phase. |
+
+**Coverage.** The current view follows recorded panel steps, named signals, inbox prerequisites, worker deliveries and job status. It detects cycles within panel waits and within inbox prerequisites separately. A wait expressed only in conversation and a cycle spanning both systems still need human interpretation. HCO cannot silence an independent HCOM idle warning. An operator can use `--diagnose` to distinguish it from an overdue step.
 
 Count a saved draft, test result, verified receipt, checkpoint acknowledgement or archived verdict as progress for its corresponding step. Repeated status queries, reminders and unrelated activity cannot reset that clock. Reconcile after startup, compaction and before shutdown. Keep uncertain work visible and preserve the zero-worker shutdown rule.
 

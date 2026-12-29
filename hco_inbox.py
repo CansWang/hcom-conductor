@@ -1,5 +1,6 @@
 """Private, per-feature coordination. Only managed teams use this protocol."""
 from contextlib import contextmanager, closing
+from graphlib import CycleError, TopologicalSorter
 import hashlib
 import json
 import os
@@ -572,7 +573,36 @@ def dispatch(folder, session, team, agents, role, mid, revision):
         return [dict(r) for r in db.execute("SELECT recipient,state,transport,event,reason FROM deliveries WHERE id=?", (mid,))]
 
 
-def watch_targets(db, team, agents, entries, policy):
+def prerequisite_view(db, rows, waits, issues):
+    """Edges are between messages. One owner may have several unrelated tasks."""
+    graph = TopologicalSorter()
+    blocked = set()
+    for row in rows:
+        if row["transport"] == "direct":
+            continue
+        mid = row["id"]
+        for dep in json.loads(row["body"]).get("after", ()):
+            prior = db.execute("SELECT recipient,state FROM deliveries WHERE id=?", (dep,)).fetchall()
+            if not prior:
+                blocked.add(mid)
+                issues.append(f"{mid} needs missing prerequisite {dep}. Inspect --inbox show {mid}.")
+            for owner, state in prior:
+                if state == "PROCESSED":
+                    continue
+                blocked.add(mid)
+                if state in ("FAILED", "CANCELLED", "SUPERSEDED"):
+                    issues.append(f"{mid} needs {dep} from {owner} ({state}). Reconcile before continuing.")
+                    continue
+                graph.add(mid, dep)
+                waits.append(f"{row['recipient']} ({mid}) -> {owner} ({dep}, {state})")
+    try:
+        graph.prepare()
+    except CycleError as error:
+        issues.append("Circular inbox wait: " + " -> ".join(error.args[1]))
+    return blocked
+
+
+def watch_targets(db, team, agents, entries, policy, waits_view, tracked):
     """Build advisory notices from recorded obligations. Never retry original effects."""
     import hco_panel as panel
     targets = {}
@@ -590,7 +620,16 @@ def watch_targets(db, team, agents, entries, policy):
                                   (f"panel-{request}",)).fetchone()
             if not delivery or delivery["state"] in ("FAILED", "CANCELLED", "SUPERSEDED", "PROCESSED"):
                 issues.append(f"Panel #{request} sealed without an open delivery. Verify receipt and archive.")
+        steps = panel.obligations(attempt)
+        for role, step in sorted(steps.items()):
+            chain = "lead -> review" + (" -> " + role if role != "review" else "")
+            waits_view.append(f"{chain} (panel #{request} {step})")
         for role, wait in waits.items():
+            owner = wait["owner"]
+            event = json.dumps(wait.get("event", "evidence"), ensure_ascii=True)[:100]
+            waits_view.append(f"{role} -> {owner} (signal {event})")
+            if owner not in agents:
+                issues.append(f"Missing panel dependency owner for {role}. Inspect --panel-action status.")
             path = [role]
             while path[-1] in waits:
                 owner = waits[path[-1]]["owner"]
@@ -600,7 +639,7 @@ def watch_targets(db, team, agents, entries, policy):
                 path.append(owner)
             if issues:
                 break
-        for role, step in panel.obligations(attempt).items():
+        for role, step in steps.items():
             key = attempt["owners"][role]
             entry = entries.get(key, {})
             held = entry.get("phase") in DRAINING
@@ -617,9 +656,11 @@ def watch_targets(db, team, agents, entries, policy):
             # the same report does not restart this seat's timer.
             token = panel.notice_token(attempt, role, step, entry)
             targets[role] = dict(token=token, label=label, command=None if blocked else "--panel-action status",
-                                 delay=0 if held and role in attempt["notify"] else policy["reminder_seconds"],
+                                 delay=0 if role in attempt["notify"] else policy["reminder_seconds"],
                                  base=attempt["base"], stage=attempt["stage"], revision=attempt["revision"])
-    for row in db.execute("SELECT *" + JOIN + "WHERE " + OPEN + " ORDER BY seq"):
+    rows = db.execute("SELECT *" + JOIN + "WHERE " + OPEN + " ORDER BY seq").fetchall()
+    blocked_messages = prerequisite_view(db, rows, waits_view, issues)
+    for row in rows:
         role = row["recipient"]
         if agents.get(role, (None,))[0] != row["owner"] or not row["owner"]:
             issues.append(f"{row['id']} for {role}: verify missing or changed owner before transfer")
@@ -628,31 +669,53 @@ def watch_targets(db, team, agents, entries, policy):
             issues.append(f"{row['id']} for {role}: {row['transport']}. Reconcile the HCOM event before retry.")
             continue
         body = json.loads(row["body"])
-        if row["transport"] not in ("routed", "reminded", "queued") or dependencies_pending(db, body):
+        if row["id"] in blocked_messages:
             continue
-        hold = entries.get(row["owner"], {}).get("phase")
-        if hold == "recover":
+        if row["transport"] == "direct":
+            label = f"{role} -> reconcile direct event #{row['event']} ({row['state']})"
+            waits_view.append(label)
+            tracked.append((role, message_token(row), label))
             continue
-        if hold in DRAINING and row["state"] != "PROCESSING" and not continuation(db, row, body):
-            queued.add(role)
+        if row["transport"] not in ("routed", "reminded", "queued", "launch"):
             continue
         if attempt and row["event"] == attempt["request"]:
-            continue  # The panel already knows which seat owes the next action.
-        if row["state"] == "PROCESSING" and body.get("kind") != "review":
-            continue  # No evidence that a running task is stalled.
+            continue  # The panel owns this exchange until its verified reply.
+        if row["transport"] == "launch":
+            waits_view.append(f"lead -> {role} (worker report for {row['id']}, {row['state']})")
+        if body.get("report"):
+            waits_view.append(f"lead -> inspect worker report {row['id']} ({row['state']})")
+        hold = entries.get(row["owner"], {}).get("phase")
+        if hold == "recover":
+            waits_view.append(f"{row['id']} -> {role} checkpoint recovery")
+            continue
+        if hold in DRAINING and row["state"] != "PROCESSING" and not continuation(db, row, body):
+            waits_view.append(f"{row['id']} -> {role} checkpoint preparation")
+            queued.add(role)
+            continue
+        if row["transport"] == "launch" or (row["state"] == "PROCESSING" and body.get("kind") != "review"):
+            # A claimed operation or worker launch is never retried. Track it separately.
+            label = f"{role} -> record result for {row['id']} ({row['state']})"
+            waits_view.append(label)
+            tracked.append((role, message_token(row), label))
+            continue
         command = "--inbox list"
         if body.get("kind") == "review" and not row["event"]:
             # A review requires an original HCOM receipt from its author.
             role = next((r for r, (k, _) in agents.items() if k == row["author"]), None)
             if not role:
+                issues.append(f"{row['id']}: original author missing. Check the review receipt.")
                 continue
             source_hold = entries.get(row["author"], {}).get("phase")
             if source_hold in DRAINING and not continuation(db, row, body):
                 continue
+            waits_view.append(f"{row['recipient']} -> {role} (original review receipt for {row['id']})")
             command = "--inbox retry " + row["id"]
+        if attempt and role in attempt["waits"]:
+            continue
         targets.setdefault(role, dict(token=message_token(row),
                                       label=f"inbox {row['id']} ({row['state']})", command=command,
-                                      delay=policy["reminder_seconds"], stage=body.get("stage"),
+                                      delay=0 if row["transport"] == "queued" else policy["reminder_seconds"],
+                                      stage=body.get("stage"), base=body.get("base"),
                                       revision=body.get("revision")))
     # A later request may arrive after a reviewer finished its previous turn
     # without acknowledging preparation. Ask about that checkpoint only.
@@ -668,60 +731,10 @@ def watch_targets(db, team, agents, entries, policy):
 
 
 def sweep(folder, session, team, agents):
-    """Capture direct events. Nudge released recipients or the original review author once."""
-    notices = []
-    with gate(folder, team) as holds, database(folder) as db:
+    """Refresh receipts first. All automatic reminders use the same dependency and safety checks."""
+    with gate(folder, team), database(folder) as db:
         register(db, team, agents)
         import_events(folder, db, agents)
-        if get(db, "gap") or phases.paused(folder):
-            return
-        panel_active = get(db, "panel/current") not in (None, "null")
-        for row in db.execute("SELECT *" + JOIN + "WHERE transport='queued' AND state='SAVED'"):
-            owner, mid = row["owner"], row["id"]
-            body = json.loads(row["body"])
-            if not owner or paused_for(db, row, body, holds.get(owner)) or dependencies_pending(db, body):
-                continue
-            review = body.get("kind") == "review"
-            key = row["author"] if review else owner
-            agent = next((a for k, a in agents.values() if k == key), None)
-            if not agent or paused_for(db, row, body, holds.get(key)):
-                continue
-            cmd = "retry " + mid if review else "list"
-            notices.append((agent["name"], cmd, key, row["recipient"], mid, message_token(row)))
-    if panel_active:
-        import hco_panel
-        hco_panel.wake(folder, session, team, agents, automatic=True)
-    for name, cmd, key, recipient, mid, task in notices:
-        if phases.paused(folder) or context.session_key(folder, session) != team:
-            return
-        with gate(folder, team) as holds, database(folder) as db:
-            row = db.execute("SELECT *" + JOIN + "WHERE id=? AND recipient=?", (mid, recipient)).fetchone()
-            if (not row or row["transport"] != "queued" or message_token(row) != task or get(db, "gap")
-                    or row["owner"] != agents.get(recipient, (None,))[0]):
-                continue
-            body = json.loads(row["body"])
-            if (dependencies_pending(db, body) or paused_for(db, row, body, holds.get(key))
-                    or paused_for(db, row, body, holds.get(row["owner"]))):
-                continue
-            token = notice_key(db, team, key, task)
-            if notice_state(db, token):
-                continue  # Further attempts go through the watchdog, including its safety checks.
-            attempt = reserve_notice(db, token, context.settings(folder / "context", team))
-            if not attempt:
-                continue
-        outcome = "delivery uncertain"
-        try:
-            context.run("hcom", "send", "--from", "hco-inbox", "@" + name, "--intent", "request",
-                        "--", f"Pending coordination. Run hco {folder.name} --inbox {cmd} at the next safe boundary. "
-                        "Check existing authorization and evidence before acting.")
-            outcome = "reminder sent"
-        except context.ERRORS:
-            pass
-        with database(folder) as db:
-            if finish_notice(db, token, attempt, outcome) and outcome == "reminder sent":
-                db.execute("""UPDATE deliveries SET transport='reminded' WHERE id=? AND recipient=?
-                              AND owner=? AND state='SAVED' AND transport='queued'""",
-                           (mid, recipient, row["owner"]))
     context.watchdog(folder, session, team, agents, managed=True)
 
 

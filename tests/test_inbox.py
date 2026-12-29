@@ -231,9 +231,14 @@ class Inbox(unittest.TestCase):
         def notify(args, **kwargs):
             if args[0] != "hcom":
                 return send(args, **kwargs)
+            if args[1] == "term":
+                return json.dumps(dict(ready=True, prompt_empty=True, input_text=""))
             notices.append(args)
             return "sent"
-        with patch.object(ctx, "members", return_value={"starting": starting}), \
+        lead = self.agents["lead"][1]
+        lead["status"] = "listening"
+        with patch.object(ctx, "members", return_value={"starting": starting, "lead1": lead}), \
+                patch.object(ctx, "plan_id", return_value="rev"), \
                 patch.object(subprocess, "check_output", side_effect=notify):
             with self.assertRaisesRegex(ValueError, "Stored"):
                 self.run_action("lead", "send", id="next", text="original", to=["review"], kind="review")
@@ -385,7 +390,8 @@ class Inbox(unittest.TestCase):
             if args[:2] == ("hcom", "term"):
                 return json.dumps(dict(ready=True, prompt_empty=True, input_text=""))
             return real(*args, **kwargs)
-        with patch.object(ctx, "run", side_effect=send), patch.object(box.time, "time", return_value=10):
+        with patch.object(ctx, "run", side_effect=send), patch.object(box.time, "time", return_value=10), \
+                patch.object(ctx, "plan_id", return_value="rev"):
             for _ in range(2):
                 box.sweep(self.folder, "session", "team", self.agents)
         self.assertEqual(len(sends), 1)
@@ -438,6 +444,97 @@ class Inbox(unittest.TestCase):
         with box.database(self.folder) as db:
             db.execute("DELETE FROM meta WHERE key='gap'")
         self.assertEqual(len(self.watch(6, "recover")[1]), 1)
+
+    def test_round_663_idle_chair(self):
+        import hco_panel as panel
+        self.agents["review-claude"] = ("peer", dict(name="rclaude-fox", status="active"))
+        self.hold()
+        self.agents["review"][1]["status"] = "listening"
+        self.agents["lead"][1]["status"] = "listening"
+        state = dict(team="team", request=663, owners={"review":"review1", "review-claude":"peer", "lead":"lead1"},
+                     seats={"review":"agy", "review-claude":"claude"}, drafts={"review":"saved"}, tasks={},
+                     revision="rev", base="base", stage="plan", notify={}, waits={})
+        with box.database(self.folder) as db:
+            box.put(db, panel.ACTIVE, json.dumps(state))
+        result, sent = self.watch(1)
+        self.assertFalse(sent)
+        self.assertEqual(result["health"], "WAITING")
+        self.assertEqual(result["waits"], ["lead -> review -> review-claude (panel #663 draft)"])
+        self.assertEqual(set(result["rows"]), {"review-claude"})
+        result, sent = self.watch(602, "recover")
+        self.assertFalse(sent)
+        self.assertEqual(result["health"], "ATTENTION")
+        self.assertIn("no recorded progress", result["issues"][0])
+        state["drafts"]["review-claude"] = "done"
+        with box.database(self.folder) as db:
+            box.put(db, panel.ACTIVE, json.dumps(state))
+        result, sent = self.watch(603)
+        self.assertFalse(sent)
+        self.assertEqual(result["health"], "WAITING")
+        self.assertEqual(set(result["rows"]), {"review"})
+        self.assertIn("allocate", result["rows"]["review"]["label"])
+        self.assertEqual(result["rows"]["review"]["age"], 0)
+
+    def test_prerequisite_cycle_missing_and_failed(self):
+        with box.database(self.folder) as db:
+            for mid, dep in (("A", "B"), ("B", "A"), ("C", "missing"), ("D", "failed"), ("failed", None)):
+                box.submit(db, dict(id=mid, text=mid, after=[dep] if dep else []), "owl", "review1", {"lead":"lead1"})
+            db.execute("UPDATE deliveries SET state='FAILED' WHERE id='failed'")
+        self.agents["lead"][1]["status"] = "listening"
+        result, sent = self.watch(1, "recover")
+        self.assertFalse(sent)
+        self.assertEqual(result["health"], "ATTENTION")
+        self.assertIn("lead (A) -> lead (B, SAVED)", result["waits"])
+        for marker in ("Circular inbox wait", "missing prerequisite", "FAILED"):
+            self.assertIn(marker, str(result["issues"]))
+
+    def test_worker_milestone_and_job_protection(self):
+        mid = box.assignment(self.folder, "session", "work-A", "tree", "rev", "Task")
+        box.bind_worker(self.folder, mid, "work-A")
+        self.run_action("work-A", "claim", mid)
+        path = self.folder / "context/work-A1.json"
+        self.agents["work-A"][1]["status"] = "listening"
+        ctx.write(path, dict(jobs={"CI":"running"}))
+        result, sent = self.watch(1, "recover")
+        self.assertFalse(sent)
+        self.assertIn("worker report", str(result["waits"]))
+        ctx.write(path, dict(jobs={"CI":"finished"}))
+        self.assertEqual(self.watch(599)[0]["health"], "WAITING")
+        self.assertEqual(self.watch(608)[0]["health"], "WAITING")
+        result, sent = self.watch(1200, "recover")
+        self.assertEqual(result["health"], "ATTENTION")
+        self.assertFalse(sent)
+        self.run_action("work-A", "complete", mid, result="report")
+        ctx.write(path, dict(jobs={"CI":"recorded"}))
+        self.assertEqual(self.watch(1201)[0]["health"], "CLEAR")
+
+    def test_final_reminder_rechecks_checkout(self):
+        self.hold("lead")
+        self.agents["lead"][1]["status"] = "listening"
+        root = self.folder.parent.parent
+        changed = root / "untracked"
+        changed.write_text("reviewed")
+        revision = ctx.review_revision(self.folder, "final")
+        self.run_action("work-A", "send", id="final", to=["lead"], stage="final",
+                        text="evidence", revision=revision)
+        self.hold()
+        changed.write_text("different")
+        self.assertFalse(self.watch(1, "recover")[1])
+        changed.write_text("reviewed")
+        self.assertEqual(len(self.watch(2, "recover")[1]), 1)
+
+    def test_released_queue_protects_busy_and_typed_input(self):
+        self.hold("lead")
+        self.run_action("work-A", "send", id="A", to=["lead"], text="result")
+        self.hold()
+        lead = self.agents["lead"][1]
+        with patch.object(ctx, "plan_id", return_value="rev"):
+            lead["status"] = "active"
+            self.assertFalse(self.watch(1)[1])
+            lead["status"] = "listening"
+            self.assertFalse(self.watch(2, typed=True)[1])
+            self.assertEqual(len(self.watch(3)[1]), 1)
+            self.assertFalse(self.watch(4)[1])
 
     def test_panel_cycle_and_timeout(self):
         import hco_panel as panel

@@ -541,29 +541,7 @@ def launch_defaults(folder, config):
     return snapshot
 
 
-def review_revision(folder, stage):
-    # Bind planning to the plan, and final reviews to the integrated contents
-    # including staged, unstaged and untracked files outside ignored local state.
-    root = folder.parent.parent
-    plan = output("git", "-C", root, "hash-object", folder / "PLAN.md")
-    if stage == "plan":
-        return plan
-    digest = hashlib.sha256(plan.encode())
-    def files(*args):
-        return sp.check_output(["git", "-C", root, "ls-files", "-z", *args])
-    digest.update(files("--stage"))
-    changed = files("--modified", "--others", "--exclude-standard").split(b"\0")
-    for name in sorted(set(changed) - {b""}):
-        path = root / os.fsdecode(name)
-        digest.update(name + b"\0")
-        if path.is_symlink():
-            digest.update(b"link:" + os.readlink(os.fsencode(path)))
-        elif path.is_file():
-            digest.update(str(path.stat().st_mode).encode())
-            digest.update(output("git", "-C", root, "hash-object", "--no-filters", "--", path).encode())
-        else:
-            digest.update(b"absent-or-submodule")
-    return digest.hexdigest()
+review_revision = ctx.review_revision
 
 
 def review_history(folder):

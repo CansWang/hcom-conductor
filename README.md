@@ -428,7 +428,7 @@ alert_seconds = 600
 max_reminders = 3
 ```
 
-- A held notice for an existing panel step or a recovery with inbox work can prompt a check on the next poll. Empty-inbox recovery waits 60 seconds. Other idle handoffs wait 180 seconds. When a new assignment is queued behind preparation, the reminder asks the agent to check its checkpoint first.
+- A pending panel notice, a released queued item or a recovery with inbox work can prompt a check on the next poll. Empty-inbox recovery waits 60 seconds. Other idle handoffs wait 180 seconds. When a new assignment is queued behind preparation, the reminder asks the agent to check its checkpoint first.
 - HCO checks the live identity, idle status, empty prompt and reported jobs. Running tests and unfinished analysis stay protected. The monitor cannot discover every detached process. The agent must check the actual revision, approvals and evidence.
 - `--recover` skips the initial delay only. It shares the retry interval and limit with the monitor. An uncertain delivery counts toward the limit. HCO sends reminders, never a second copy of an operation.
 - Check `-l` or `--diagnose` for **ATTENTION** after the alert interval, an exhausted budget or a circular panel wait. Inspect `--panel-action status` and `--inbox list` before acting. A reminder is not proof of progress.
@@ -438,7 +438,11 @@ max_reminders = 3
 
 HCO saves the sealed critique and the lead's inbox entry together. If publication was interrupted, the original chair can inspect `--inbox show panel-REQUEST` and use `--inbox retry panel-REQUEST` for a verified queued delivery. Replace REQUEST with the original request number. HCO restores a missing critique and refuses conflicting contents. For uncertain delivery, check the original HCOM event before any operator resolution. Never submit a second verdict to work around a missing receipt.
 
-See the [coordination reliability plan](docs/coordination-reliability-plan.md) for the staged rollout and remaining safeguards.
+**Reading a wait.** In `--diagnose` or the last monitor sample in `-l`, each arrow points to the next person or result needed. For example, `lead -> review -> review-claude (panel #663 draft)` means Claude owes a draft. The chair can be idle. HCOM may still issue a separate idle warning. Check the saved dependency before intervening.
+
+The monitor reports missing or failed prerequisites, circular inbox dependencies, panel waits and outstanding jobs. It checks released inbox work through the same safety checks as other automatic reminders. It verifies the current plan or integrated checkout before reminding a reviewer. The time since recorded progress is independent of the retry timer. An active agent can trigger an overdue warning without receiving a reminder. A long legitimate test can do that too. Inspect its output before intervening. Messages in progress stay available for reconciliation.
+
+See the [offline handoff drill](benchmarks/continuity/README.md#handoff-failure-drill) and [coordination reliability plan](docs/coordination-reliability-plan.md) for the evidence and remaining safeguards.
 
 ## Browse deferred proposals
 

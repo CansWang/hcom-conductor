@@ -21,3 +21,4 @@ __pycache__/
 !/benchmarks/continuity/scenarios.py
 !/benchmarks/continuity/suite.sh
 !/benchmarks/continuity/test_recovery.py
+!/benchmarks/continuity/handoffs.py

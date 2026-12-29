@@ -109,3 +109,28 @@ bash benchmarks/continuity/inbox-first.sh --targeted --live "$scratch"
 The launcher compares full history and a single original for each task. It then runs both tasks with the original plus closed IDs. Six live teams run two at a time, with the same limits as the inbox-first suite. To run one team, add `--case gap` with `--strategy history`, `--strategy targeted` or `--strategy targeted-status` to the single managed run above.
 
 [The lookup logic](lookup.py) permits one original per recovery. A missing, mismatched or blank original, a broad gap or a further request causes one full-history read. The driver discards proposed actions while requesting evidence. If the final reply still requests help, or no evidence was fetched for the hidden N40 value, it records an error and withholds that round's actions. The fixture tests recovery, without changing live agent instructions.
+
+## Handoff failure drill
+
+**TL;DR** The original watchdog passed two of six checks. Durable handoffs raised that to three. Adding dependency-aware reminders passed all six. These are deterministic checks of specific failure cases. They do not estimate uptime or productivity.
+
+The [offline drill](handoffs.py) runs the actual monitor sweep and panel wake code in a temporary Git repository with synthetic agents and a local SQLite message bus. It simulates a send timeout, a slow draft, unfinished test analysis and a circular dependency. No live models, accounts or running sessions are needed. All three versions faced the same sequence on December 29, 2026.
+
+| Required behavior | Initial watchdog | Stage 1 | Stage 2 |
+| --- | --- | --- | --- |
+| Keep a pending notice after a send timeout | Fail | Pass | Pass |
+| Leave a working reviewer and waiting chair alone | Pass | Pass | Pass |
+| Flag overdue work even if the agent still looks active | Fail | Fail | Pass |
+| Send one reminder when that reviewer becomes idle | Pass | Pass | Pass |
+| Wait for test analysis to be recorded, then notify once | Fail | Fail | Pass |
+| Report circular prerequisites without sending | Fail | Fail | Pass |
+
+The earlier watchdog could rediscover an unfinished draft even after losing its wake notice. That explains why it passed the fourth check while failing the first. Stage 1 retained that notice. Stage 2 also routed the release of queued work through the watchdog, so the monitor waited until the test results were recorded.
+
+From the HCO root, supply a verified, writable scratch directory. This drill uses Python 3.9+ and Git. An intentional wake-up warning is expected. The command exits with a nonzero status if any check fails.
+
+```bash
+python3 -IB benchmarks/continuity/handoffs.py --scratch "$scratch"
+```
+
+To compare another trusted version with the same drill, add `--source /path/to/checkout`. The original watchdog and stage 1 correspond to the commits titled “Capture tested handoff watchdog and coordination reliability plan” and “Persist handoff attempts and seal the panel reply atomically with its inbox entry”. The clock is synthetic. Separate [panel tests](../../tests/test_panel.py) cover sealed verdict recovery and the compaction sequence using real tmux and simulated clients.

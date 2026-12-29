@@ -437,6 +437,31 @@ def plan_id(folder):
     return run("git", "-C", folder.parent.parent, "hash-object", folder / "PLAN.md")
 
 
+def review_revision(folder, stage):
+    # Bind planning to the plan, and final reviews to the integrated contents
+    # including staged, unstaged and untracked files outside ignored local state.
+    root = folder.parent.parent
+    plan = plan_id(folder)
+    if stage == "plan":
+        return plan
+    digest = hashlib.sha256(plan.encode())
+    def files(*args):
+        return sp.check_output(["git", "-C", root, "ls-files", "-z", *args])
+    digest.update(files("--stage"))
+    changed = files("--modified", "--others", "--exclude-standard").split(b"\0")
+    for name in sorted(set(changed) - {b""}):
+        path = root / os.fsdecode(name)
+        digest.update(name + b"\0")
+        if path.is_symlink():
+            digest.update(b"link:" + os.readlink(os.fsencode(path)))
+        elif path.is_file():
+            digest.update(str(path.stat().st_mode).encode())
+            digest.update(run("git", "-C", root, "hash-object", "--no-filters", "--", path).encode())
+        else:
+            digest.update(b"absent-or-submodule")
+    return digest.hexdigest()
+
+
 def guidance(command):
     return (f"Context assistance: after assignment, use {command} --context-agent show for your own "
             "request, jobs and recovery note. Only when assist is enabled, save short checkpoints "
@@ -711,15 +736,21 @@ def poll(folder, session, team, config, inbox=None):
             watchdog(folder, session, team, roster, managed=False)
 
 
-def watch_snapshot(folder, team, agents, managed, state, policy):
+def watch_snapshot(folder, team, agents, managed, state, policy, waits=None, tracking=None):
     """Read durable obligations under the context lock, never infer them from prose."""
     import hco_phase
     import hco_inbox
     if state.get("team") != team:
         return {}, ["Waiting for samples from this team."]
+    if waits is None:
+        waits = []
+    tracked = []
+    if tracking is None:
+        tracking = {}
     phase = hco_phase.paused(folder)
     if phase:
-        return {}, [f"Phase {phase}. Coordination paused."]
+        waits.append(f"Phase {phase}. Coordination paused. Inspect --phase-status.")
+        return {}, []
     entries = state["agents"]
     tasks, issues = {}, []
     pending = set()
@@ -727,11 +758,13 @@ def watch_snapshot(folder, team, agents, managed, state, policy):
         with hco_inbox.database(folder, readonly=True) as db:
             if hco_inbox.get(db, "gap"):
                 return {}, ["HCOM history gap. Reconcile before recovery."]
-            tasks, issues = hco_inbox.watch_targets(db, team, agents, entries, policy)
+            tasks, issues = hco_inbox.watch_targets(db, team, agents, entries, policy, waits, tracked)
             pending = {row["owner"] for row in hco_inbox.pending(db)}
     for role, (key, agent) in agents.items():
         entry = entries.get(key)
         if not entry:
+            if role in tasks:
+                issues.append(f"{role} has no current sample. Verify the monitor and live session.")
             tasks.pop(role, None)
             continue
         if entry.get("phase") == "recover":
@@ -741,12 +774,20 @@ def watch_snapshot(folder, team, agents, managed, state, policy):
                 tasks[role] = dict(token=entry["recovery"], label="restore checkpoint after compaction",
                                    command="--context-agent show",
                                    delay=0 if key in pending else policy["recovery_seconds"])
+        note = read(folder / "context" / (key + ".json"))
+        jobs = {name: status for name, status in note.get("jobs", {}).items() if status != "recorded"}
+        for name, status in sorted(jobs.items()):
+            waits.append(f"{role} -> job {json.dumps(name)[:80]} ({status})")
+        milestone = [entry.get("restored"), sorted([k, v] for k, v in jobs.items())]
+        for owner, token, label in tracked:
+            if owner == role:
+                tracking[hco_inbox.fingerprint((key, token, milestone))] = label
         if role not in tasks:
             continue
         task = tasks[role]
         task["key"] = key
-        note = read(folder / "context" / (key + ".json"))
-        if any(status != "recorded" for status in note.get("jobs", {}).values()):
+        task["milestone"] = milestone
+        if jobs:
             task["protected"] = "job or analysis outstanding"
         elif agent.get("status") != "listening":
             task["protected"] = "agent not idle"
@@ -767,8 +808,11 @@ def show_health(report):
     print("Coordination health:", report["health"])
     for line in report["issues"]:
         print(" ", line)
+    for wait in report.get("waits", []):
+        print("  ", wait)
     for role, row in report["rows"].items():
-        print(f"  {role}: {row['label']} · {row['status']} · reminders {row['attempts']}")
+        print(f"  {role}: {row['label']} · {row['status']} · attempts {row['attempts']}"
+              f" · unchanged {row.get('age', 0)}s")
 
 
 def safe_notice(folder, session, team, agent, task):
@@ -785,7 +829,7 @@ def safe_notice(folder, session, team, agent, task):
         return False
     if task.get("base") and run("git", "-C", folder.parent.parent, "rev-parse", "HEAD") != task["base"]:
         return False
-    if task.get("stage") == "plan" and task.get("revision") != plan_id(folder):
+    if task.get("stage") in ("plan", "final") and task.get("revision") != review_revision(folder, task["stage"]):
         return False
     return True
 
@@ -805,31 +849,43 @@ def watchdog(folder, session, team, agents, *, managed, mode="automatic"):
             return report
         policy = {k: config.get(k, v) for k, v in WATCH.items()}
         state = read(path / "state.json")
-        tasks, issues = watch_snapshot(folder, team, agents, managed, state, policy)
+        waits, tracking = [], {}
+        tasks, issues = watch_snapshot(folder, team, agents, managed, state, policy, waits, tracking)
+        report["waits"] = list(dict.fromkeys(waits))
         report["issues"] = issues
         previous = state.get("watchdog", {}).get("rows", {})
         now = time.time()
+        # Track evidence separately from activity and delivery timers. A reminder
+        # or repeated query cannot count as progress on the underlying work.
+        prior = state.get("watchdog", {}).get("obligations", {})
+        obligations = report["obligations"] = {}
+        for token, label in tracking.items():
+            obligations[token] = prior.get(token, now)
+            if now - obligations[token] >= policy["alert_seconds"]:
+                issues.append(f"{label} overdue. Inspect evidence without repeating work.")
         for role, task in tasks.items():
             row = previous.get(role, {}).copy()
             if row.get("token") != task["token"] or row.get("key") != task["key"]:
                 row = dict(key=task["key"], token=task["token"], since=now, attempts=0)
             report["rows"][role] = row
             row["label"] = task["label"]
+            if row.get("milestone") != task["milestone"]:
+                row.update(milestone=task["milestone"], progress=now)
+            row["age"] = max(0, int(now - row["progress"]))
             if task.get("attempt"):
                 saved = task["attempt"]
                 row.update(last=saved["stamp"], attempts=saved["attempts"], delivery=saved["outcome"])
             if task.get("protected"):
                 row["status"] = task["protected"]
-                if task["protected"] == "messages already waiting":
-                    if now - row["since"] >= policy["alert_seconds"]:
-                        issues.append(f"{role} has unread or held messages. Check the terminal.")
-                else:
-                    row["since"] = now
+                if row["age"] >= policy["alert_seconds"]:
+                    issues.append(f"{role} has no recorded progress for {row['age']}s. "
+                                  f"Inspect {row['status']} without interrupting work.")
+                row["since"] = now
                 continue
             elapsed = max(0, int(now - row["since"]))
             row["status"] = f"waiting {elapsed}s"
             exhausted = row["attempts"] >= policy["max_reminders"]
-            if exhausted or elapsed >= policy["alert_seconds"]:
+            if exhausted or row["age"] >= policy["alert_seconds"]:
                 issues.append(f"{role} needs operator attention. Inspect --diagnose and saved evidence.")
             if not task["command"] or exhausted:
                 continue
@@ -841,7 +897,7 @@ def watchdog(folder, session, team, agents, *, managed, mode="automatic"):
                 due[role] = task
         if mode == "diagnose" and state.get("watchdog_version") != 1:
             issues.append("No background watchdog sample yet. Older monitors need a restart.")
-        report["health"] = "ATTENTION" if issues else "WAITING" if tasks else "CLEAR"
+        report["health"] = "ATTENTION" if issues else "WAITING" if tasks or waits else "CLEAR"
         if mode == "diagnose" or state.get("team") != team:
             return report
         if state.get("watchdog") != report:

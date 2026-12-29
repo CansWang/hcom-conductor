@@ -640,7 +640,7 @@ def notice_token(state, role, step, entry=None):
                               (entry or {}).get("restored")))
 
 
-def wake(folder, session, team, agents, *, automatic=False):
+def wake(folder, session, team, agents):
     with inbox.gate(folder, team) as holds, inbox.database(folder) as db:
         state = current(db)
         if not state or state["team"] != team or inbox.get(db, "gap"):
@@ -664,8 +664,6 @@ def wake(folder, session, team, agents, *, automatic=False):
                     or notice_token(latest, role, step, entries.get(key)) != task):
                 continue
             token = inbox.notice_key(db, team, key, task)
-            if automatic and inbox.notice_state(db, token):
-                continue  # Subsequent attempts need the watchdog's safety checks.
             attempt = inbox.reserve_notice(db, token, ctx.settings(folder / "context", team))
             if not attempt:
                 continue
@@ -674,7 +672,7 @@ def wake(folder, session, team, agents, *, automatic=False):
             require(ctx.session_key(folder, session) == team, "Team changed")
             require(inbox.roster(session, starting=True).get(role, (None,))[0] == key, "Seat changed")
             require(ctx.run("git", "-C", folder.parent.parent, "rev-parse", "HEAD") == state["base"]
-                    and (state["stage"] != "plan" or ctx.plan_id(folder) == state["revision"]), "Revision changed")
+                    and ctx.review_revision(folder, state["stage"]) == state["revision"], "Revision changed")
             sp.run(
                 [
                     "hcom",
