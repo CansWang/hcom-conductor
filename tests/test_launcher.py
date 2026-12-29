@@ -518,6 +518,12 @@ else:
         self.assertIn("Team permissions: default", self.cmd(APP, "demo", "-l"))
         self.assertNotIn("YOLO", self.cmd("tmux", "show-options", "-t", session, "-v", "status-left"))
 
+        # Let the monitor release both locks before removing its heartbeat directory.
+        import hco_context as ctx
+        self.path = self.local / "demo/context"
+        self.cmd("tmux", "kill-session", "-t", session)
+        self.wait_context(lambda: not ctx.running(self.path, "supervisor.lock") and not ctx.running(self.path))
+
     def test_startup_only_options(self):
         for option in (["--init"], ["--install", self.repo], ["--list"], ["--view", "lead"],
                        ["--worker", "A", self.repo]):

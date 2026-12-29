@@ -20,6 +20,8 @@ Wait for the user to assign a task or explicitly resume one. A feature name or s
 
 **TL;DR** When assigned to a panel, use these steps instead of the single-Codex exchange examples. The chair coordinates existing seats. No reviewer delegates a new review or edits project files. The lead owns integration. One panel assessment counts as one round.
 
+If a reviewer disappears, report the missing role and preserve evidence. Only the operator may use `--replace-reviewer ROLE`. After a replacement, verify the roster and current stage. A superseded request is closed. If the review is still authorized and needed, the lead uses a new message ID and event, and every reviewer independently checks the target again. Never reuse a draft, vote or confirmation as proof of a fresh review. A replacement notice grants no permission to start unrelated work or reopen a closed phase.
+
 Use `hco demo --panel-action status` after a notice, interruption or compaction. Substitute the actual feature name. Check the revision, round limit, active dependencies and own saved work before continuing. Keep the same approvals, scratch limits, reporting rules and stage checks as for single reviews.
 
 1. **Lead** Send a managed `kind=review` request to `["review"]` with the stage, revision and `base` equal to the full current HEAD commit. Include the authorized scope and evidence. Record your own assessment independently.

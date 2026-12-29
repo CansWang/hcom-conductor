@@ -112,6 +112,8 @@ hco demo --reviews             # rebuild the review index from saved evidence
 
 Start at `.hcom-local/demo/reviews/README.md`. Each panel report lives at `reviews/panel/<stage>/<request-event>/CRITIQUE.md` under the feature folder. The stage is `plan` or `final`. The request event is the original HCOM message number.
 
+For a lost reviewer, preview [operator-confirmed replacement](../README.md#replace-a-missing-reviewer) using the exact role in `-l`. A missing chair uses `review`, regardless of model. If a reviewer disappears after confirming a draft but before delivery, the new panel starts the same round from a fresh request. Every reviewer examines it independently. The previous critique and confirmations remain historical evidence. A sealed verdict requires reconciliation before replacement.
+
 For a missed notice, use `hco demo --panel-action wake`. If the target or reviewer identity changed, inspect the evidence before using `hco demo --panel-action cancel`. Reconcile remaining inbox work and ask the lead for a fresh request. For a completed, blocked round, follow [planning recovery](../README.md#resolve-a-blocked-plan) or [final review recovery](../README.md#resolve-a-blocked-final-review).
 
 [Panel design notes](review-panel-plan.md) · [Scope-based review proposal](review-convergence-plan.md) · [Back to README](../README.md)

@@ -253,6 +253,7 @@ A new feature can take coordination from the profile. Changing an existing featu
 | `hco demo -P earlier` | [Brief the lead from an earlier feature](#bring-in-history-from-earlier-features) |
 | [`hco demo --diagnose`](#recover-stalled-handoffs) | Inspect outstanding handoffs and compaction recovery without sending anything |
 | `hco demo --recover` | Ask verified idle agents to check their current obligations |
+| `hco demo --replace-reviewer review --dry-run` | Preview [replacement of a missing reviewer](#replace-a-missing-reviewer) |
 | `hco demo --phase-status` | Inspect [phase closure](#phase-closure) and outstanding work |
 | [`hco --backlog`](#browse-deferred-proposals) | Browse open proposals across this checkout and optionally prepare a linked feature |
 | `hco demo --proposals [P1]` | Read all deferred ideas or one proposal, even after shutdown |
@@ -585,6 +586,32 @@ current PLAN.md + authorized base in both histories <----------+
 ```
 
 When reconnecting or running `-l`, a missing, dead or ambiguous reviewer pane triggers a warning. Inspect the team before continuing. Reconnecting preserves existing windows and never appoints a replacement reviewer.
+
+## Replace a missing reviewer
+
+**TL;DR** From an operator terminal, run `hco demo -l` and preview **one missing seat**. Use `review` for a single Codex reviewer or the panel chair. For a panel peer, use the exact missing role shown by the warning, for example `review-codex`.
+
+```sh
+hco demo -l
+hco demo --replace-reviewer review-codex --dry-run
+hco demo --replace-reviewer review-codex
+```
+
+1. Check for unfinished tests, shell jobs or analysis. The preview checks recorded jobs, surviving agents, permissions, inbox deliveries, the current review and client availability. Replacing Gemini also checks the latest stable AGY version online. Use the same executable search path as the original launch.
+2. Read the proposed change, including any review being superseded and whether the team runs in YOLO mode. Press Enter once to confirm that no unrecorded job remains. Type `no` to cancel. HCO checks again after confirmation. The replacement keeps the live team's client, model selection and permissions. Profile edits apply only to future launches.
+3. Verify the new role with `-l`. HCO opens one new pane and checks its HCOM registration. The lead, other reviewers, workers and monitor keep running. If the reviewer still has a window or a registered agent, inspect that session first. Use [handoff recovery](#recover-stalled-handoffs) for a missed notice.
+
+```text
+reviewer lost during round 2
+  |-- sealed verdict or uncertain delivery -> stop and reconcile evidence
+  `-- confirmed missing seat -> preserve unfinished attempt -> new reviewer
+                                               |
+                          fresh request -> repeat round 2 with no inherited votes
+```
+
+**What survives?** Completed rounds, decisions and checkpoints stay intact. On managed teams HCO keeps an interrupted panel attempt under `panel/superseded/<event>` in the inbox database and marks its delivery superseded. HCO asks the lead for a new independent review after registration if a pending request was retired. The lead must check that work is still authorized. On legacy teams, ask the lead to issue a new request for any interrupted review. Replies to the previous request cannot authorize a new review.
+
+**When to pause.** A sealed verdict, uncertain delivery, missing ownership, unresolved jobs, a closing or closed phase, or multiple missing reviewers needs operator attention. If launch or registration fails after retirement, inspect `-l` before retrying. The previous votes stay retired. If the lead is preparing for compaction or the notification is uncertain, check its inbox and relay the printed instructions at a safe boundary. HCO never retries the launch automatically.
 
 ## Resolve a blocked plan
 

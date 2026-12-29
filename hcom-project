@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Open a feature in tmux. First launch sets up .hcom-local in the current Git checkout."""
 import argparse
-from contextlib import contextmanager
+from contextlib import closing, contextmanager, nullcontext
 from datetime import datetime
 import fcntl
 import hashlib
@@ -1017,6 +1017,9 @@ def verify_single_exchange(folder, row, messages):
     base = output("git", "-C", root, "rev-parse", "--verify", "HEAD^{commit}")
     if row["revision"] != review_revision(folder, row["stage"]):
         raise ValueError("The reviewed revision changed. Request a fresh review.")
+    retired = ctx.read(folder / "reviews/replacement.json")
+    if retired.get("team") == team and row["request"] <= retired["through"]:
+        raise ValueError("Request predates reviewer replacement. Request a fresh independent review.")
     managed = inbox.live("=" + session)
     started = max(int(team.rsplit(":", 1)[1]),
                   *(float(agents[role][1].get("created_at") or 0) for role in ("lead", "review")))
@@ -1035,6 +1038,9 @@ def verify_single_exchange(folder, row, messages):
         with inbox.database(folder, readonly=True) as db:
             if inbox.get(db, "gap"):
                 raise ValueError("Reconcile the managed inbox gap before recording")
+            cutoff = json.loads(inbox.get(db, "review/replacement", "{}"))
+            if cutoff.get("team") == team and row["request"] <= cutoff["through"]:
+                raise ValueError("Request predates reviewer replacement. Request a fresh independent review.")
             request = panel.route(db, agents, row["request"], "lead", "review")
             reply = panel.route(db, agents, row["reply"], "review", "lead")
             for body, msg, link in ((request, messages[0], None), (reply, messages[1], row["request"])):
@@ -1364,7 +1370,55 @@ def view_project(target, role, roles):
         sys.exit(1)
 
 
-def stop_panes(session):
+def launch_guidance(folder, team, managed, phase_record, context_config=None):
+    command = f"{shlex.quote(str(LAUNCHER))} {folder.name}"
+    common = (f"Project {folder.name}. Once assigned, read {folder.parent}/PROTOCOL.md before acting. "
+              f"Use {folder}/PLAN.md as the single source of truth and {folder}/STATUS.md for progress. "
+              "Permission settings do not expand task scope or grant required user approvals. ")
+    if not context_config and (folder / "context").exists():
+        context_config = ctx.settings(ctx.private_dir(folder), team)
+    if context_config and context_config["mode"] in ("assist", "auto"):
+        common += ctx.guidance(command)
+    if managed:
+        common += inbox.guidance(command)
+    if phase_record:
+        common += f"Feature phase at launch: {phase_record['state']}. " + phases.guidance(command)
+    return command, common
+
+
+def new_window(session, name, cwd, *argv, notes=None):
+    # HCOM feeds Antigravity's SessionStart hook via HCOM_NOTES.
+    extra = ["-e", "HCOM_NOTES=" + notes] if notes else []
+    return output("tmux", "new-window", "-d", "-P", "-F", "#{pane_id}", *extra,
+                  "-t", session + ":", "-n", name, "-c", cwd, shutil.which("hcom"), *argv)
+
+
+def reviewer_window(session, role, root, config, yolo, command, common, agy_check):
+    roles = panel.seats(config["names"])
+    client = roles[role]
+    if config["names"] == ["codex"]:
+        common += ("You are the independent Codex reviewer. Stay idle until a user request or "
+                   "a review request from the lead. Never initiate work from a project name or an old plan. "
+                   "Independently critique the plan and later the integrated result, reply via HCOM, "
+                   "then wait. Do not edit files or delegate.")
+    else:
+        common += panel.instructions(command, roles, role)
+    argv = [client, "--run-here", "--tag", panel.tag(role)]
+    flags = ["--dangerously-skip-permissions"] if yolo else []
+    if client == "agy":
+        if panel.agy_identity() != agy_check[0]:
+            panel.refuse_agy("The executable changed during team startup. Inspect the partial team.")
+        return new_window(session, role, root, *argv, "--model", config["model"], *flags, notes=common)
+    if client == "codex":
+        # Prevent HCOM from injecting a network override.
+        flags = ["-c", "sandbox_workspace_write.network_access=false"]
+        if yolo:
+            flags.append("--dangerously-bypass-approvals-and-sandbox")
+    option = "--append-system-prompt" if client == "claude" else "--hcom-system-prompt"
+    return new_window(session, role, root, *argv, *flags, option, common)
+
+
+def stop_panes(session, *, replacing=False, yolo=None):
     """Only operate on the standard, unshared panes of this exact feature."""
     fmt = ("#{pane_id}|#{pane_pid}|#{window_name}|#{@hco_task}|#{pane_dead}|"
            "#{window_linked}|#{synchronize-panes}|#{pane_in_mode}|#{pane_start_command}")
@@ -1373,6 +1427,8 @@ def stop_panes(session):
     for line in ctx.run("tmux", "list-panes", "-s", "-t", "=" + session, "-F", fmt).splitlines():
         pane, pid, role, task, dead, linked, sync, mode, command = line.split("|", 8)
         if task or role.startswith("work-"):
+            if replacing and (dead, linked, sync) == ("0", "0", "0"):
+                continue
             sys.exit(f"Refusing shutdown: worker {task or role} present. Zero workers required.")
         if role not in (*roles, "lead", "dashboard") or role in panes:
             sys.exit(f"Refusing shutdown: unexpected or duplicate pane {pane}. Inspect tmux.")
@@ -1383,10 +1439,216 @@ def stop_panes(session):
         expected = [] if role == "dashboard" else [tool, "--run-here", "--tag", panel.tag(role)]
         if not args or Path(args[0]).name != "hcom" or args[1:5] != expected:
             sys.exit(f"Cannot verify {role} pane {pane}. Inspect tmux before stopping.")
+        if replacing and role != "dashboard":
+            bypass = ("--dangerously-bypass-approvals-and-sandbox" if tool == "codex"
+                      else "--dangerously-skip-permissions")
+            panel.require((bypass in args) == yolo, "Live permissions disagree with the launch marker")
         panes[role] = (pane, pid)
     if not panes:
         sys.exit("Cannot verify team panes.")
     return panes
+
+
+def replacement_layout(folder, session, role):
+    """Identify one absent seat without disturbing live workers or other reviewers."""
+    require = panel.require
+    require(private_feature(folder), "Expected a private, saved feature")
+    phases.guard(folder)
+    team = ctx.session_key(folder, session)
+    target = "=" + session
+    config = panel.live(session)
+    roles = panel.seats(config["names"])
+    require(role in roles, f"Choose an exact seat from {list(roles)}")
+    mode = ctx.run("tmux", "show-environment", "-t", target, "HCO_PERMISSION_MODE")
+    require(mode in ("HCO_PERMISSION_MODE=default", "HCO_PERMISSION_MODE=yolo"), "Unknown team permissions")
+    yolo = mode.endswith("=yolo")
+    panes = stop_panes(session, replacing=True, yolo=yolo)
+    require(set(panes) == (set(roles) - {role}) | {"lead", "dashboard"},
+            "Expected exactly the requested reviewer pane to be missing. Check -l.")
+    agents = inbox.roster(session, starting=True)
+    keys = {r: k for r, (k, _) in agents.items()}
+    require({r for r in agents if not r.startswith("work-")} == set(panes) - {"dashboard"},
+            "Cannot match surviving agents to the team")
+    raw = json.loads(ctx.run("hcom", "list", "--json"))
+    require(isinstance(raw, list) and not any(a.get("tag") == panel.tag(role)
+            or a.get("name", "").startswith(panel.tag(role) + "-") for a in raw),
+            "Reviewer still registered. Inspect its process and reconcile before replacement.")
+    for r in set(panes) - {"dashboard"}:
+        agent = agents[r][1]
+        require(agent["launch_context"]["pane_id"] == panes[r][0]
+                and agent.get("status") == "listening" and agent.get("unread_count") == 0
+                and agent.get("held_count") == 0, f"Settle busy or unread work for {r} first.")
+    jobs = phases.job_issues(folder)
+    require(not jobs, "Unfinished jobs. " + " | ".join(jobs))
+    marker = ctx.run("tmux", "show-environment", "-t", target, "HCO_COORDINATION")
+    managed = marker != "HCO_COORDINATION=legacy"
+    expected = inbox.VERSION if config["names"] == ["codex"] else inbox.PANEL_VERSION
+    require(marker == "HCO_COORDINATION=" + expected or (not managed and config["names"] == ["codex"]),
+            "Unknown or mismatched coordination mode. Inspect the team.")
+    require(ctx.run("tmux", "show-environment", "-t", target, "PATH") == "PATH=" + os.environ["PATH"],
+            "Launch PATH changed. Use the original team environment.")
+    history = review_history(folder)
+    counts = review_counts(folder)[0]
+    ReviewState(folder, counts, history)
+    return dict(team=team, config=config, panes=panes, keys=keys, yolo=yolo,
+                phase=phases.read(folder), managed=managed, counts=counts, lead=agents["lead"][1]["name"],
+                last=history[-1]["reply"] if history else 0,
+                base=ctx.run("git", "-C", folder.parent.parent, "rev-parse", "HEAD"),
+                plan=review_revision(folder, "plan")), agents
+
+
+def replacement_review(folder, role, live, agents, db):
+    """Only a uniquely identified unfinished review can be retired with the seat."""
+    require = panel.require
+    if db is None:
+        bus = folder / "bus/hcom.db"
+        require(bus.is_file() and not bus.is_symlink(), "Missing legacy bus. Reconcile before replacement.")
+        with closing(sqlite3.connect(bus.as_uri() + "?mode=ro", uri=True)) as conn:
+            through = conn.execute("SELECT coalesce(max(id),0) FROM events WHERE type='message'").fetchone()[0]
+        return dict(through=through, attempt=None, request=None,
+                    previous=ctx.read(folder / "reviews/replacement.json").get("time"))
+    require(inbox.get(db, "mode") == inbox.VERSION and
+            (inbox.get(db, "panel/enabled") == "yes") == (live["config"]["names"] != ["codex"]),
+            "Inconsistent managed team settings")
+    inbox.import_events(folder, db, agents)
+    require(not inbox.get(db, "gap"), "Reconcile inbox history before replacement")
+    attempt = panel.current(db)
+    if attempt:
+        require(not attempt.get("sent"), "Sealed panel verdict. Reconcile delivery and archive before replacement.")
+        require(attempt["team"] == live["team"] and attempt["seats"] == panel.seats(live["config"]["names"])
+                and role in attempt["owners"] and all(live["keys"].get(r) == key
+                    for r, key in attempt["owners"].items() if r != role),
+                "Panel ownership changed. Reconcile before replacement.")
+    request = None
+    for row in db.execute("SELECT *" + inbox.JOIN + "WHERE " + inbox.OPEN):
+        body = json.loads(row["body"])
+        require(row["transport"] not in ("sending", "uncertain", "blocked", "direct"),
+                f"Reconcile ambiguous delivery {row['id']} first")
+        if body.get("kind") != "review":
+            require(row["recipient"] != role, f"Reconcile outstanding work {row['id']} first")
+            continue
+        require(not request and row["recipient"] == "review" and row["transport"] == "routed"
+                and row["event"] and row["event"] > live["last"] and not body.get("reply_to")
+                and row["author"] == live["keys"]["lead"] and row["owner"]
+                and row["generation"] == inbox.get(db, "generation")
+                and (role == "review" or row["owner"] == live["keys"]["review"]),
+                "Reconcile conflicting requests or outstanding verdict deliveries before replacement.")
+        request = dict(id=row["id"], event=row["event"], owner=row["owner"], state=row["state"],
+                       stage=body["stage"], revision=body["revision"])
+    if attempt:
+        require(request and request["event"] == attempt["request"]
+                and request["owner"] == attempt["owners"]["review"]
+                and not inbox.get(db, f"panel/superseded/{attempt['request']}"),
+                "Reconcile panel request ownership before replacement")
+    if request:
+        require(request["revision"] == review_revision(folder, request["stage"]),
+                "Review target changed. Reconcile the stale request first.")
+    return dict(through=int(inbox.get(db, "cursor", 0)), attempt=attempt, request=request,
+                previous=inbox.get(db, "review/replacement"))
+
+
+def inspect_replacement(folder, session, role, expected=None):
+    """Caller holds the feature lock. Keep human input outside all locks."""
+    live, agents = replacement_layout(folder, session, role)
+    with (inbox.gate(folder, live["team"]) if expected else nullcontext()), (
+            inbox.database(folder) if live["managed"] else nullcontext()) as db:
+        if db is not None and not expected:
+            db.execute("SAVEPOINT preview")
+        review = replacement_review(folder, role, live, agents, db)
+        snapshot = dict(live, **review)
+        if not expected:
+            if db is not None:
+                db.execute("ROLLBACK TO preview")
+            return snapshot
+        panel.require(expected == snapshot and ctx.session_key(folder, session) == live["team"]
+                      and not phases.job_issues(folder), "Team or review changed. Inspect again.")
+        request, attempt = review["request"], review["attempt"]
+        retired = attempt["owners"][role] if attempt else None
+        if request and role == "review":
+            retired = request["owner"]
+        audit = dict(team=live["team"], role=role, through=review["through"], time=panel.now(),
+                     retired=retired, request=request)
+        if db is None:
+            ctx.write(folder / "reviews/replacement.json", audit)
+        else:
+            if request:
+                event = request["event"]
+                inbox.put(db, f"panel/superseded/{event}", json.dumps(attempt or request))
+                inbox.reconcile(db, request["id"], dict(recipient="review", action="SUPERSEDED",
+                                reason=f"Operator replacing {role}. Request a fresh independent review."), agents)
+                if attempt:
+                    inbox.put(db, panel.ACTIVE, "null")
+            inbox.put(db, "review/replacement", json.dumps(audit))
+            inbox.log(db, "review/replacement", role, "retired", json.dumps(audit))
+
+
+def replace_reviewer(folder, session, role, dry_run):
+    require = panel.require
+    require(not os.environ.get("HCOM_PROCESS_ID") and (dry_run or sys.stdin.isatty()),
+            "Use an interactive operator terminal to replace a reviewer")
+    os.environ["HCOM_DIR"] = str(folder / "bus")
+    with directory_lock(folder):
+        before = inspect_replacement(folder, session, role)
+    config, yolo = before["config"], before["yolo"]
+    client = panel.seats(config["names"])[role]
+    if client == "agy":
+        panel.validate_model(config["model"], [client])
+    require(shutil.which("hcom"), "Missing HCOM launcher")
+    check = panel.preflight(dict(config, names=[client]), yolo)
+    print(f"{folder.name}: replace missing {role} ({client}) only. Permissions: {'YOLO' if yolo else 'default'}.")
+    if before["request"]:
+        print(f"Supersede request #{before['request']['event']}. Preserve evidence and repeat the round from scratch.")
+    if dry_run:
+        print("Dry run. No reviewer started or review superseded.")
+        return
+    require(input("Confirm no unrecorded jobs remain. Enter to replace or type no to cancel: ") == "", "Cancelled")
+    require(shutil.which("hcom") and shutil.which(client), "Launch tools changed. Check PATH and retry.")
+    if check and panel.preflight(dict(config, names=[client]), yolo) != check:
+        panel.refuse_agy("Reviewer executable changed. Retry replacement.")
+    root = folder.parent.parent
+    with directory_lock(folder):
+        command, prompt = launch_guidance(folder, before["team"], before["managed"], before["phase"])
+        prompt += review_prompt(command, before["counts"], config["names"] != ["codex"])
+        prompt += "Fresh replacement. Wait for a new request. Never inherit earlier findings, votes or confirmations. "
+        inspect_replacement(folder, session, role, before)
+        # Commit retirement first. A failed launch leaves a missing seat, never an inherited vote.
+        try:
+            pane = reviewer_window(session, role, root, config, yolo, command, prompt, check)
+        except (OSError, sp.SubprocessError) as error:
+            sys.exit(f"Seat retired but launch unverified ({error}). Inspect -l before retrying. "
+                     "Reissue any interrupted review with a fresh request.")
+    deadline = time.monotonic() + 12
+    while time.monotonic() < deadline:
+        require(ctx.session_key(folder, session) == before["team"], "Team changed. Inspect -l.")
+        roster = inbox.roster(session, starting=True)
+        if role in roster:
+            key, agent = roster[role]
+            require(agent["launch_context"]["pane_id"] == pane and key not in before["keys"].values()
+                    and (not before["attempt"] or key != before["attempt"]["owners"][role])
+                    and roster.get("lead", (None,))[0] == before["keys"]["lead"],
+                    "Cannot verify replacement ownership. Inspect -l.")
+            print(f"Verified fresh {role} in {pane}. No completed round charged.")
+            break
+        time.sleep(.25)
+    else:
+        sys.exit(f"Registration unverified for {pane}. Inspect -l before retrying. No automatic retry.")
+    if before["request"]:
+        note = (f"Review #{before['request']['event']} superseded after {role} replacement. "
+                "At a safe boundary, check the stage and current revision. If still authorized and needed, "
+                "issue a new independent review with a fresh request ID. No prior votes carry over.")
+        print(note)
+        with directory_lock(folder):
+            phases.guard(folder)
+            require(ctx.session_key(folder, session) == before["team"], "Team changed. Inspect -l.")
+            if before["keys"]["lead"] in inbox.held(folder, before["team"]):
+                sys.exit("Lead is preparing for compaction. Relay the fresh request after recovery.")
+            try:
+                ctx.run("hcom", "send", "--from", "hco-panel", "@" + before["lead"],
+                        "--intent", "request", "--", note, timeout=8)
+            except ctx.ERRORS:
+                sys.exit("Reviewer restored. Lead notification uncertain. Check the bus before relaying the request.")
+    elif not before["managed"]:
+        print("Legacy team. Ask the lead to reissue any unfinished review with a new request event.")
 
 
 def stop_snapshot(folder, session):
@@ -1739,8 +2001,10 @@ def main():
                       help="operator: replace a supervised monitor between polls and verify its first sweep")
     mode.add_argument("--backlog", action="store_true", help="browse deferred proposals across this checkout")
     mode.add_argument("--projects", action="store_true", help="list saved features in this checkout")
+    mode.add_argument("--replace-reviewer", metavar="ROLE",
+                      help="operator: restore one missing reviewer pane after confirmation")
     mode.add_argument("--stop", action="store_true", help="exit a named team with zero workers, keeping saved history")
-    parser.add_argument("--dry-run", action="store_true", help="inspect shutdown readiness with --stop, without exiting")
+    parser.add_argument("--dry-run", action="store_true", help="preview --stop or --replace-reviewer without acting")
     mode.add_argument("-r", "--remove", action="store_true", help="pick or name a stopped feature, then press Enter twice to delete")
     mode.add_argument("-v", "--view", metavar="ROLE", help="jump to claude, codex, dashboard or an exact window name such as work-A")
     for role in ("claude", "codex", "dashboard"):
@@ -1787,8 +2051,12 @@ def main():
     if args.panel_action and (setting_context or setting_reviews or args.coordination or args.max_workers is not None
                               or args.goal is not None):
         parser.error("Use --panel-action alone")
-    if args.dry_run and not args.stop:
-        parser.error("--dry-run requires --stop")
+    if args.dry_run and not (args.stop or args.replace_reviewer):
+        parser.error("--dry-run requires --stop or --replace-reviewer")
+    if args.replace_reviewer is not None and (
+            not args.project or args.goal is not None or args.config or args.prior or select_panel
+            or setting_context or setting_reviews or args.max_workers is not None or args.coordination):
+        parser.error("use NAME --replace-reviewer ROLE [--dry-run] without other settings")
     if args.stop and (not args.project or args.goal is not None or setting_context or setting_reviews
                       or args.max_workers is not None or args.coordination):
         parser.error("use NAME --stop [--dry-run] without other settings")
@@ -1885,6 +2153,11 @@ def main():
         if not private_feature(folder):
             parser.error("Phase commands require a complete, private, Git-ignored feature")
         return phase_command_main(folder, session, args)
+    if args.replace_reviewer is not None:
+        try:
+            return replace_reviewer(folder, session, args.replace_reviewer, args.dry_run)
+        except ctx.ERRORS as error:
+            sys.exit(f"Reviewer replacement needs inspection: {error}")
     if args.stop:
         try:
             return stop_feature(folder, session, args.dry_run)
@@ -2088,7 +2361,7 @@ def main():
         for role in roles:
             if live_panes.count(role + "|0") != 1:
                 print(f"WARNING: degraded review team. Missing or ambiguous {role} pane. "
-                      "Reconcile before requesting review. No replacement started.",
+                      f"Inspect with hco {folder.name} --replace-reviewer {role} --dry-run. No replacement started.",
                       file=sys.stderr, flush=True)
     if viewing:
         if args.list and saved_feature(folder):
@@ -2142,32 +2415,9 @@ def main():
             else:
                 print("Plan BLOCKED. Review rounds required: plan 1, final 1.")
         return view_project(target, args.view, roles)
-    command = f"{shlex.quote(str(LAUNCHER))} {args.project}"
-    common = (f"Project {args.project}. Once assigned, read {local}/PROTOCOL.md before acting. "
-              f"Use {folder}/PLAN.md as the single source of truth and {folder}/STATUS.md for progress. "
-              "Permission settings do not expand task scope or grant required user approvals. ")
-    context_config = snapshot.get("context")
-    if context and not context_config:
-        context_config = context.settings(context.private_dir(folder), team)
-    if context_config and context_config["mode"] in ("assist", "auto"):
-        common += context.guidance(command)
-    if managed:
-        common += inbox.guidance(command)
-    if phase_record:
-        common += f"Feature phase at launch: {phase_record['state']}. " + phases.guidance(command)
     hcom = shutil.which("hcom")
+    command, common = launch_guidance(folder, team, managed, phase_record, snapshot.get("context"))
     claude_args = ["--dangerously-skip-permissions"] if yolo else []
-    # Prevent HCOM from injecting a network override. Codex does not enforce
-    # workspace-write restrictions when its sandbox is disabled.
-    codex_args = ["-c", "sandbox_workspace_write.network_access=false"]
-    if yolo:
-        codex_args.append("--dangerously-bypass-approvals-and-sandbox")
-
-    def window(name, cwd, *argv, notes=None):
-        # HCOM 0.7.32 feeds Antigravity's SessionStart hook via HCOM_NOTES.
-        extra = ["-e", "HCOM_NOTES=" + notes] if notes else []
-        return output("tmux", "new-window", "-d", "-P", "-F", "#{pane_id}", *extra,
-                      "-t", session + ":", "-n", name, "-c", cwd, hcom, *argv)
 
     if args.worker:
         if not active:
@@ -2213,7 +2463,7 @@ def main():
             if managed:
                 mid = inbox.assignment(folder, session, name, tree, revision, prompt)
                 prompt += f" Claim launch assignment {mid} before starting and complete it after durable delivery."
-            pane = window(name, tree, "claude", "--run-here", "--tag", "work",
+            pane = new_window(session, name, tree, "claude", "--run-here", "--tag", "work",
                           *claude_args, "--hcom-prompt", prompt)
             if managed:
                 inbox.bind_worker(folder, mid, pane)
@@ -2226,10 +2476,6 @@ def main():
         # Only an explicit goal or a requested prior briefing starts a turn.
         common += review_prompt(command, counts, is_panel)
         initial_limit = snapshot["max_workers"] if snapshot else worker_limit(folder)
-        reviewer = common + ("You are the independent Codex reviewer. Stay idle until a user request or "
-                             "a review request from the lead. Never initiate work from a project name or an old plan. "
-                             "Independently critique the plan and later the integrated result, reply via HCOM, "
-                             "then wait. Do not edit files or delegate.")
         lead = common + (f"You are the Claude Code lead. Coordinate with the review-tagged Codex here. "
                          "Wait for an explicit user task or instruction to resume. Before that, do not inspect "
                          "files, infer tasks, send messages, plan, or launch workers. A question alone is not a task. "
@@ -2295,18 +2541,9 @@ def main():
         if yolo:
             sp.run(["tmux", "set-option", "-t", session, "status-left",
                     "#[bg=red,fg=white,bold] YOLO #[default] "], check=True)
-        for role, client in roles.items():
-            prompt = common + panel.instructions(command, roles, role) if is_panel else reviewer
-            flags = codex_args if client == "codex" else claude_args
-            if client == "agy":
-                if panel.agy_identity() != agy_check[0]:
-                    panel.refuse_agy("The executable changed during team startup. Inspect the partial team.")
-                window(role, root, client, "--run-here", "--tag", panel.tag(role),
-                       "--model", config["model"], *flags, notes=prompt)
-                continue
-            option = "--append-system-prompt" if client == "claude" else "--hcom-system-prompt"
-            window(role, root, client, "--run-here", "--tag", panel.tag(role), *flags, option, prompt)
-        window("lead", root, "claude", "--run-here", "--tag", "lead",
+        for role in roles:
+            reviewer_window(session, role, root, config, yolo, command, common, agy_check)
+        new_window(session, "lead", root, "claude", "--run-here", "--tag", "lead",
                *claude_args, "--append-system-prompt", lead, *initial)
         if briefing:
             pending.unlink(missing_ok=True)

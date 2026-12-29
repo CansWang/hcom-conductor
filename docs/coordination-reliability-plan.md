@@ -1,6 +1,6 @@
 # HCO coordination reliability plan
 
-**TL;DR** Save every handoff before attempting delivery. Show who owes the next step, protect active work and recover only the unfinished step. Start with the two places where a crash can leave a review stuck. The reliability branch implements the first four stages through review authorization. Operator-controlled reviewer replacement remains proposed. See the [offline comparison](../benchmarks/continuity/README.md#handoff-failure-drill).
+**TL;DR** Save every handoff before attempting delivery. Show who owes the next step, protect active work and recover only the unfinished step. Start with the two places where a crash can leave a review stuck. The reliability branch implements all five stages, including [operator-controlled reviewer replacement](../README.md#replace-a-missing-reviewer). Live provider evaluation remains outstanding. See the [offline comparison](../benchmarks/continuity/README.md#handoff-failure-drill).
 
 HCO is the conductor. HCOM carries messages between agents. A wake notice asks an agent to inspect saved work. A receipt links a message to a recorded HCOM event. Neither proves that the work is finished.
 
@@ -80,11 +80,15 @@ Stage 4 addresses [W1–W3](weaknesses.md) in the [launcher](../hcom-project). E
 
 The [launcher tests](../tests/test_launcher.py) exercise default dispatch, unrelated histories, stale and contradictory messages, historical reconciliation and degraded reattachment. The [managed test](../tests/test_panel.py) changes the reviewer identity before recording each stage. Reattachment warns about missing or ambiguous review panes and leaves the team in place.
 
-## 5. Replace a reviewer safely (planned)
+## 5. Replace a reviewer safely
 
 **TL;DR** Keep replacement separate from recovery and require the operator to confirm the affected seat.
 
-For a missing reviewer, offer operator-confirmed replacement of just that seat. Recheck jobs, ownership, client preflight and permissions. Preserve evidence, retire the previous identity and reject late replies. For an open round, supersede the incomplete attempt and request fresh independent verification without charging a completed round. Never inherit another seat's confirmation. Escalate ambiguous deliveries or a missing chair with a sealed verdict before replacement.
+Use `--replace-reviewer ROLE --dry-run` and confirm with the same command without `--dry-run`. The [launcher](../hcom-project) rechecks the live team, surviving agent identities, approval state, reported jobs, permission markers, client preflight, review target and pending delivery before acting. A sealed verdict or ambiguous send needs reconciliation. Automatic recovery has no authority to replace a reviewer.
+
+In a managed team, retirement of the unfinished request, preservation of the old panel state and removal of active confirmations share one inbox transaction. The launcher commits retirement before opening the new pane. This ordering prevents a crash from transferring a vote to the new reviewer. If registration fails, check the actual panes and inbox before retrying. For legacy teams the latest request boundary lives in `reviews/replacement.json`. The new reviewer needs a new request. Historical records and completed rounds stay in place.
+
+The [replacement tests](../tests/test_replacement.py) cover single, panel and legacy exchanges, a changed plan during confirmation, released and missing roles, permission drift, AGY preflight, stale requests and identities, closed phases, sealed verdicts and notification failure with an existing worker.
 
 ## Rollout and planned verification
 
