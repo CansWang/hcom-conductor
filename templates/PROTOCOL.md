@@ -6,6 +6,16 @@ Read applicable user and repository instructions, including AGENTS.md and CLAUDE
 
 Wait for the user to assign a task or explicitly resume one. A feature name or saved plan alone authorizes no investigation, messaging, planning or implementation. The reviewer waits for a review request. Permission flags do not replace required user decisions.
 
+## Phase closure
+
+**TL;DR** Once assigned, check `hco demo --phase-status` at handoff and after restart or compaction. Use your feature name in place of `demo`. If phase tracking is off, preserve the saved workflow. A reply about future work is information only.
+
+1. **ACTIVE.** Work only within the authorized scope. The lead records optional improvements and questions using `--record-proposal`. Report material defects immediately. Never defer a blocker just to close.
+2. **CLOSING.** Stop new assignments and investigation. Finish in-flight checks and analysis, record all jobs, collect reports and exit workers. Complete outstanding review deliveries with real evidence. During handoff send results to the lead as `kind=evidence` or use `include_report`. Inspect held messages and refer uncertain obligations to the operator. Keep user-accepted findings and failed checks visible.
+3. **Lead only.** Read the current version and revision from `--phase-status`. Supply the JSON fields it lists on standard input to `--close-phase`. Include every required check. For FAIL or MISSING cite the actual user decision in `disposition`. If no decision exists, wait. Never infer approval. Verify CLOSED before reporting completion. A changed target needs operator review.
+4. **CLOSED.** Wait. Answer from saved evidence. When asked about P1, read `--proposals P1`. Save the answer with a unique source reference, then wait again. Ask which item if ambiguous. Report new safety risks immediately and use `alert: true`. Never infer a task from a question, an answer, permission, a prior draft, a queued message or a checkpoint. Do not edit the plan, run experiments, request reviews or launch workers.
+5. If the user wants to start P1, show `hco demo --start-proposal P1 --as demo-p2` for their terminal. Never run operator decisions yourself. The separate feature starts with planning only. It needs its own implementation authorization.
+
 ## Review panel
 
 **TL;DR** When assigned to a panel, use these steps instead of the single-Codex exchange examples. The chair coordinates existing seats. No reviewer delegates a new review or edits project files. The lead owns integration. One panel assessment counts as one round.

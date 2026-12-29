@@ -262,3 +262,31 @@ class Inbox(unittest.TestCase):
         mid = box.assignment(self.folder, "session", "work-A", "tree", "rev", "Task")
         box.bind_worker(self.folder, mid, "work-A")
         self.assertEqual(self.run_action("work-A", "claim", mid)["original"]["text"], "Task")
+
+    def test_phase_holds_dispatch_and_claim(self):
+        import hco_phase as phase
+        p = phase.new(self.folder, target=dict(base="commit", plan="plan", final="rev", outcome="APPROVED"))
+        self.hold("review")
+        self.run_action("lead", "send", id="old", to=["review"], text="earlier")
+        self.hold()
+        p["state"] = phase.CLOSING
+        phase.save(self.folder, p)
+        for action, args in (("retry", ["old"]), ("send", [])):
+            with self.assertRaisesRegex(ValueError, "Stored"):
+                self.run_action("lead", action, *args, id="new", to=["review"], text="late")
+        self.assertEqual(self.run_action("review", "show", "new")["original"]["text"], "late")
+        self.assertIsNone(self.run_action("review", "list")["next_candidate"])
+        self.run_action("review", "ack", "old")
+        with self.assertRaisesRegex(ValueError, "CLOSING"):
+            self.run_action("review", "claim", "old")
+        with self.assertRaisesRegex(ValueError, "CLOSING"):
+            box.assignment(self.folder, "session", "work-B", "/repo", "rev", "task")
+        self.hold("lead")
+        self.run_action("work-A", "send", id="report", to=["lead"], kind="evidence", text="results")
+        self.hold()
+        self.run_action("lead", "claim", "report")
+        self.run_action("lead", "complete", "report", result="saved")
+        with patch.object(box, "live", return_value=True), patch.object(box.sp, "check_output",
+                        wraps=box.sp.check_output) as calls:
+            box.sweep(self.folder, "session", "team", self.agents)
+            self.assertFalse(any(c.args[0][0] == "hcom" for c in calls.call_args_list))

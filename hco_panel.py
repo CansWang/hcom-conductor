@@ -12,6 +12,7 @@ import sys
 
 import hco_context as ctx
 import hco_inbox as inbox
+import hco_phase as phases
 
 CLIENTS = ("agy", "codex", "claude")
 NEON = "gemini-4-neon-xhigh"
@@ -704,6 +705,7 @@ def command(folder, session, action, revision, history, can_open=None):
             return
         require(not inbox.get(db, "gap"), "Reconcile HCOM history before proceeding")
         if action == "open":
+            phases.guard(folder)
             require(agents[actor][0] not in holds, "Finish context recovery before starting review")
             require(actor == "review" and not state, "Only the chair may open one attempt at a time")
             event = data.get("request")

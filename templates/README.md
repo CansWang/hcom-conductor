@@ -24,6 +24,8 @@ If planning stalls, run `hco my-feature --check-reviews plan`. At the ceiling, r
 
 For a stalled implementation review, check `hco my-feature --check-reviews final`. At the limit, pause, extend with `hco my-feature --extend-review final 1`, or accept the unchanged reviewed implementation with `hco my-feature --accept-final`. Check the action, then press Enter once to confirm or Ctrl+C to cancel. HCO saves the revision and findings automatically. Have the lead recheck after confirmation. User acceptance preserves failed tests and the reviewers’ verdicts.
 
+[Phase closure](PROTOCOL.md#phase-closure) applies to new features. Run `hco my-feature --phase-status` to see the handoff. CLOSING means the lead still needs to settle evidence. CLOSED means a reply only updates the record. Use `hco my-feature --proposals` or `hco my-feature --proposals P1` even after shutdown. To select that item, run `hco my-feature --start-proposal P1 --as next-feature`, check the scope and press Enter. Open `hco next-feature` and ask for planning. For an older saved feature, reconcile outstanding work and local instructions, stop cleanly, then run `hco my-feature --adopt-phase` before starting fresh.
+
 Run `hco my-feature --reviews` to refresh the history of reviews and user decisions. If the team has exited, reopen it with `hco my-feature` and explicitly ask the lead to resume from STATUS.md.
 
 [PROTOCOL.md](PROTOCOL.md) guides the agents. Each feature has its own plan, status, reports, reviews and HCOM history. Local files stay in this checkout. Reinstalling preserves your customized templates and project files.

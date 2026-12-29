@@ -455,6 +455,7 @@ def agent_action(folder, session, action):
         if not isinstance(data, dict):
             raise ValueError("Expected a JSON object on stdin")
     team = session_key(folder, session)
+    import hco_phase
     inbox = managed_inbox(folder, session)
     agents = members(session)
     matches = [k for k, a in agents.items() if a["launch_context"]["process_id"] == process]
@@ -482,8 +483,9 @@ def agent_action(folder, session, action):
                              history_gap=inbox.get(db, "gap"))
                 if action in ("ready", "recovered") and extra["history_gap"]:
                     raise ValueError("Reconcile HCOM history before handoff")
+        work_phase = hco_phase.paused(folder)
         if action == "show":
-            print(json.dumps(dict(**extra, request=entry.get("request"), phase=entry.get("phase"),
+            print(json.dumps(dict(**extra, work_phase=work_phase, request=entry.get("request"), phase=entry.get("phase"),
                                   checkpoint=note, current_plan=revision,
                                   outdated=bool(note and note.get("plan") != revision)), indent=2))
             print('Use --context-agent checkpoint|defer|ready|recovered with JSON on stdin. '
@@ -539,7 +541,9 @@ def agent_action(folder, session, action):
             expire(state, entry, "new checkpoint, readiness expired", now)
         write(path / "state.json", state)
         print("Context checkpoint saved. No compaction command issued.")
-        if inbox and action in ("ready", "recovered"):
+        if work_phase and action in ("ready", "recovered"):
+            print(f"Phase {work_phase}. Do not resume assignments. Read --phase-status.")
+        elif inbox and action in ("ready", "recovered"):
             with inbox.database(folder, readonly=True) as db:
                 resume = inbox.outstanding(db, key, False)
             print("Assist only. Verify and resume eligible work via --inbox list.", json.dumps(resume))
@@ -568,7 +572,7 @@ def notify(folder, agent, request, recovery):
             "Do not interrupt work or type /compact. Only built-in or human compaction is available.")
     if recovery:
         text = (f"Native compaction detected. At a safe boundary use {command} show. "
-                "Restore role instructions and verify the plan, status, approvals, reviews, jobs and messages. "
+                "Restore role instructions, verify phase status, plan, approvals, reviews, jobs and messages. Never start work during closure. "
                 f"Use {command} recovered after reconciliation. Never replay completed work or infer approval.")
     run("hcom", "send", "--from", "hco-context", "@" + agent["name"], "--intent", "request",
         "--thread", "context-" + request, "--no-wake", "--", text)

@@ -12,6 +12,7 @@ import time
 import sys
 
 import hco_context as context
+import hco_phase as phases
 
 VERSION = "managed-v1"
 PANEL_VERSION = "managed-panel-v1"
@@ -253,7 +254,7 @@ def gate(folder, team):
     path = context.private_dir(folder)
     path.mkdir(mode=0o700, exist_ok=True)
     with context.locked(path):
-        yield held(folder, team)
+        yield held(folder, team) if team is not None else {}
 
 
 def pending(db, owner=None):
@@ -321,12 +322,23 @@ def check_revision(body, revision):
         raise ValueError("Superseded revision. Reconcile before proceeding")
 
 
-def transition(db, mid, role, key, action, evidence, holds, revision):
+def work_held(phase, body, target):
+    if not phase:
+        return False
+    # Only inbound results can be processed while finishing a handoff.
+    return not (phase == phases.CLOSING and target == "lead" and (
+        body.get("kind") == "evidence" or body.get("report") or
+        body.get("kind") == "review" and body.get("reply_to")))
+
+
+def transition(db, mid, role, key, action, evidence, holds, revision, phase=None):
     row = db.execute("SELECT *" + JOIN + "WHERE id=? AND recipient=?", (mid, role)).fetchone()
     if not row or key != row["owner"] or not key:
         raise ValueError("Missing message or changed owner. Reconcile before proceeding")
     body = json.loads(row["body"])
     state = row["state"]
+    if action == "claim" and phase and (row["transport"] == "direct" or work_held(phase, body, role)):
+        raise ValueError(f"Phase {phase}. Reconcile this message without starting work")
     if action in ("ack", "claim"):
         if state not in ("SAVED", "DELIVERED", "ACKNOWLEDGED"):
             raise ValueError("Already claimed or closed. Reconcile evidence before retry")
@@ -412,6 +424,10 @@ def dispatch(folder, session, team, agents, role, mid, revision):
             if not owner or owner != row["owner"]:
                 continue
             body = json.loads(row["body"])
+            if work_held(phases.paused(folder), body, target):
+                db.execute("UPDATE deliveries SET reason=? WHERE id=? AND recipient=?",
+                           ("Phase paused. Inspect and reconcile", mid, target))
+                continue
             try:
                 check_revision(body, revision)
             except ValueError as error:
@@ -464,7 +480,7 @@ def sweep(folder, session, team, agents):
     with gate(folder, team) as holds, database(folder) as db:
         register(db, team, agents)
         import_events(folder, db, agents)
-        if get(db, "gap"):
+        if get(db, "gap") or phases.paused(folder):
             return
         panel_active = get(db, "panel/current") not in (None, "null")
         for owner, agent in agents.values():
@@ -491,7 +507,7 @@ def sweep(folder, session, team, agents):
         import hco_panel
         hco_panel.wake(folder, session, team, agents)
     for name, cmd in set(notices):
-        if context.session_key(folder, session) != team:
+        if phases.paused(folder) or context.session_key(folder, session) != team:
             return
         action = "--inbox " + cmd if cmd else "--context-agent show"
         context.run("hcom", "send", "--from", "hco-inbox", "@" + name, "--intent", "request",
@@ -546,8 +562,10 @@ def command(folder, session, argv, revision, *, payload=None):
                 or len(set(targets)) != len(targets)):
             raise ValueError("Supply distinct recipient roles in to")
         stage = data.setdefault("stage", "plan")
-        if stage not in ("plan", "final") or data.get("kind", "work") not in ("review", "work"):
-            raise ValueError("Expected stage plan/final and kind work/review")
+        if stage not in ("plan", "final") or data.get("kind", "work") not in ("review", "work", "evidence"):
+            raise ValueError("Expected stage plan/final and kind work/review/evidence")
+        if data.get("kind") == "evidence" and targets != ["lead"]:
+            raise ValueError("Evidence must go to the lead")
         if "reply_to" in data and (type(data["reply_to"]) is not int or data["reply_to"] <= 0):
             raise ValueError("Expected a positive HCOM reply_to event")
         if data.get("kind") == "review" and not (
@@ -572,6 +590,7 @@ def command(folder, session, argv, revision, *, payload=None):
     with gate(folder, team) as holds, database(folder) as db:
         register(db, team, agents)
         import_events(folder, db, agents)
+        phase = phases.paused(folder)
         if action == "resolve":
             reconcile(db, mid, data, agents)
             result = dict(reconciled=mid)
@@ -596,13 +615,14 @@ def command(folder, session, argv, revision, *, payload=None):
             else:
                 starting.clear()
         elif action == "list":
-            result = dict(hold=holds.get(key), gap=get(db, "gap"), **outstanding(db, key, key in holds))
+            result = dict(hold=holds.get(key), gap=get(db, "gap"), phase=phase,
+                          **outstanding(db, key, key in holds or phase))
         elif action == "show":
             result = details(db, mid, key)
         elif action != "retry":
-            result = transition(db, mid, role, key, action, data.get("result"), holds, revision)
+            result = transition(db, mid, role, key, action, data.get("result"), holds, revision, phase)
     if action in ("send", "retry"):
-        for agent in starting.values():
+        for agent in (() if phases.paused(folder) else starting.values()):
             # A first authorized assignment can arrive before the tool exposes a
             # session ID. Wake the exact launch without disclosing the original.
             context.run("hcom", "send", "--from", "hco-inbox", "@" + agent["name"],
@@ -611,6 +631,8 @@ def command(folder, session, argv, revision, *, payload=None):
         routes = dispatch(folder, session, team, agents, role, mid, revision)
         result = dict(id=mid, stored=True, routes=routes)
         print(json.dumps(result, indent=2))
+        if phase and any(r["transport"] in ("queued", "reminded") and work_held(phase, data, r["recipient"]) for r in routes):
+            raise ValueError(f"Stored during {phase}. Reconcile the saved message before release.")
         if any(r["transport"] in ("uncertain", "blocked", "sending") or r["reason"] and not r["event"] for r in routes):
             raise ValueError("Stored. Transport blocked or uncertain. Reconcile before release.")
     else:
@@ -650,6 +672,7 @@ def assignment(folder, session, role, tree, revision, prompt):
     """Record launch intent before tmux creation. A crash leaves inspectable work."""
     team = context.session_key(folder, session)
     with gate(folder, team) as holds, database(folder) as db:
+        phases.guard(folder)
         if holds:
             state = context.read(folder / "context/state.json")
             if any(k in holds and a["role"] == "lead" for k, a in state["agents"].items()):

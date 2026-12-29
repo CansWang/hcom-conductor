@@ -39,13 +39,25 @@ class Launcher(unittest.TestCase):
         self.assertEqual(result.returncode == 0, not fail, (argv, result.stdout, result.stderr))
         return result.stdout
 
+    def operator(self, *args, answer=b"\n", fail=False):
+        master, slave = pty.openpty()
+        try:
+            os.write(master, answer)
+            result = sp.run([APP, "demo", *args], cwd=self.repo, env=self.env, stdin=slave,
+                            text=True, capture_output=True, timeout=10)
+            self.assertEqual(result.returncode == 0, not fail, (args, result.stdout, result.stderr))
+            return result.stdout
+        finally:
+            os.close(slave)
+            os.close(master)
+
     def test_first_launch(self):
         self.cmd(APP, "demo", "Initial request", "--init")
         self.assertEqual(self.ignore.read_bytes(), b"/.hcom-local/\n")
         self.assertEqual(self.cmd("git", "status", "--porcelain"), "?? .gitignore\n")
         feature = self.local / "demo"
         self.assertEqual({p.name for p in feature.iterdir()},
-                         {"PLAN.md", "STATUS.md", "bus", "reviews", "reports", "coordination"})
+                         {"PLAN.md", "STATUS.md", "bus", "reviews", "reports", "coordination", "phase.json"})
         self.assertIn("Initial request", (feature / "PLAN.md").read_text())
         self.cmd("git", "check-ignore", "-q", feature / "PLAN.md")
 
@@ -636,6 +648,8 @@ else:
         page = reviews / "final/round-01.md"
         before = page.read_bytes()
         self.assertIn(b"Comment 6", before)
+        self.archive_round("plan", plan, 7, fail=True)
+        self.operator("--resume-phase", "Recheck original requirements")
         self.archive_round("plan", plan, 7)
         self.check_stage("final")
         self.archive_round("final", final, 9)
@@ -1116,6 +1130,8 @@ else:
         self.cmd(APP, "demo", "--extend-review", "final", "2", stdin="\n", fail=True)
         self.cmd(APP, "demo", "--accept-final", stdin="\n")
         self.check_stage("final", passed=True)
+        self.archive_round("final", rev, 9, codex="CHANGES", fail=True)
+        self.operator("--resume-phase", "Late defect in the original scope")
         self.archive_round("final", rev, 9, codex="CHANGES")
         self.check_stage("final")
 
@@ -1134,6 +1150,7 @@ else:
         self.assertIn("Plan USER_ACCEPTED", report)
         self.assertIn("Final USER_ACCEPTED", report)
         self.assertIn("3/2 required rounds", report)
+        self.operator("--resume-phase", "Correct planning evidence")
         (reviews.parent / "PLAN.md").write_text("New plan")
         new = self.check_stage("plan")
         self.cmd(APP, "demo", "--accept-plan", stdin="\n")

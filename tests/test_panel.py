@@ -464,6 +464,8 @@ sys.stdout.write("200")
                 )
                 msg = json.loads(self.cmd(APP, "demo", "--inbox", "send", stdin=json.dumps(request)))
                 self.event = msg["routes"][0]["event"]
+                self.env["HCOM_PROCESS_ID"] = "review"
+                self.cmd(APP, "demo", "--inbox", "claim", stage)
                 self.act(chair, "open")
                 self.act(peer, "draft", text="Secret draft")
                 self.assertNotIn("Secret draft", self.act(chair, "status"))
@@ -505,7 +507,10 @@ sys.stdout.write("200")
                     self.act(role, "confirm", sha256=new)
                 self.act(chair, "deliver")
                 self.act(chair, "deliver")
+                self.cmd(APP, "demo", "--inbox", "complete", stage, stdin='{"result":"verdict delivered"}')
                 self.env["HCOM_PROCESS_ID"] = "lead"
+                reply = f"panel-{self.event}"
+                self.cmd(APP, "demo", "--inbox", "claim", reply)
                 entry = dict(
                     request=self.event,
                     reply=self.event + 1,
@@ -525,6 +530,17 @@ sys.stdout.write("200")
                 report.unlink()
                 self.cmd(APP, "demo", "--reviews")
                 self.assertEqual(panel.digest(report.read_text()), new)
+                if stage == "final":
+                    record = ctx.read(self.folder/"phase.json")
+                    self.assertEqual(record["state"], "CLOSING")
+                    handoff = json.dumps(dict(version=record["version"], revision=entry["revision"],
+                        summary="passed", evidence="CI log", risks="none", verify="run CI", settled=True,
+                        checks=[dict(name="CI", status="PASS")]))
+                    self.cmd(APP, "demo", "--close-phase", stdin=handoff, fail=True)
+                self.cmd(APP, "demo", "--inbox", "complete", reply, stdin='{"result":"archived"}')
+        self.cmd(APP, "demo", "--close-phase", stdin=handoff)
+        self.assertEqual(ctx.read(self.folder/"phase.json")["state"], "CLOSED")
+        self.act(chair, "open", fail=True)
         self.assertEqual(len((self.folder / "reviews/rounds.jsonl").read_text().splitlines()), 2)
 
     def revision(self, stage):

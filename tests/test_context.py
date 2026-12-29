@@ -137,3 +137,29 @@ class Context(unittest.TestCase):
         self.assertNotEqual(first, second)
         self.assertEqual(entry["recovery"], second)
         self.assertIsNone(ctx.observe(state, entry, ctx.DEFAULTS, (None, None, "B"), 102, True))
+
+    def test_closed_recovery(self):
+        from contextlib import redirect_stdout
+        from io import StringIO
+        import hco_phase
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            path = folder/"context"
+            path.mkdir(mode=0o700)
+            ctx.write(path/"state.json", dict(team="team", agents={"key": dict(
+                name="lead", phase="recover", recovery="boundary")}))
+            ctx.write(path/"key.json", dict(note="start next task", plan="old", jobs={}))
+            agents = {"key": dict(role="lead", launch_context=dict(process_id="pid"))}
+            data = dict(settled=True, note="handoff restored", jobs={})
+            with (patch.dict("os.environ", HCOM_PROCESS_ID="pid", HCOM_DIR=str(folder/"bus")),
+                  patch.object(ctx, "private_dir", return_value=path),
+                  patch.object(ctx, "members", return_value=agents),
+                  patch.object(ctx, "session_key", return_value="team"),
+                  patch.object(ctx, "plan_id", return_value="new"),
+                  patch.object(hco_phase, "paused", return_value="CLOSED"),
+                  patch("sys.stdin", StringIO(json.dumps(data))), redirect_stdout(StringIO()) as out):
+                ctx.agent_action(folder, "session", "show")
+                ctx.agent_action(folder, "session", "recovered")
+                self.assertIn('"outdated": true', out.getvalue())
+                self.assertIn("CLOSED. Do not resume", out.getvalue())
+                self.assertNotIn("next_candidate", out.getvalue())

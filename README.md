@@ -53,6 +53,42 @@ Press **Ctrl+b**, release, then press **w** to pick a window or **d** to detach.
 
 First launch creates a Git-ignored folder at `.hcom-local/demo/` for the plan, progress, reviews and message history. Each feature name gets its own folder. If needed, HCO adds `/.hcom-local/` to the repository’s `.gitignore`.
 
+## Bring in history from earlier features
+
+**TL;DR** Use `--prior` or uppercase `-P` to give the new lead a read-only briefing task. Lowercase `-p` still sets the planning review count.
+
+```bash
+hco --projects
+hco next-phase --prior previous --panel
+```
+
+For two predecessors, use a fresh name and repeat the flag. Both predecessors must be saved feature names from this checkout.
+
+```bash
+hco combined -P first -P second
+```
+
+```text
+first/  ── copy documents ──> combined/prior/first/  ──┐
+second/ ── copy documents ──> combined/prior/second/ ─┴─> Lead reads the index
+                                                          ↓
+                                                 Summary, then wait
+```
+
+HCO saves the index at `.hcom-local/combined/prior/README.md`. The lead summarizes completed work, outstanding or uncertain issues, user answers, accepted risks and recommendations, citing the source files. Reviewers remain idle. If you also supply a new task on the command line, the lead receives it after the briefing instructions. Old decisions never authorize new work.
+
+| When | What happens |
+| --- | --- |
+| Prepare with `hco next-phase --init -P previous` | Save the snapshot now. The first fresh launch requests the briefing. |
+| Reattach or restart normally | Keep the reference index. No automatic replay of the briefing. |
+| Repeat the same flags on a fresh launch | Request another briefing from the same frozen copies. |
+| Need different or updated sources | Use a new destination feature. Source changes and deletion leave existing copies intact. |
+| Already running | Reattach without `--prior`. To add a first snapshot to a saved feature, [stop the destination team cleanly](#stop-a-team) first. |
+
+The private copies include the plan and status, phase and proposal records when present, Markdown reports and reviews, and review and decision logs. With older features, start from `STATUS.md` and the review history. HCO excludes the live message bus, inbox, agent checkpoints, team settings and nested predecessor copies. A running source may have unsaved work. Save its handoff first if you need the latest results.
+
+HCO stages up to 2,048 source documents totaling 32 MiB. It rejects linked documents and verifies copies against saved checksums at fresh launch. Owner-only read permissions help prevent accidental edits. A process with your account's privileges can still change permissions or access the original checkout. The briefing is an agent instruction, not a filesystem sandbox. Use [proposal promotion](#phase-closure) when you want to start one specific deferred item.
+
 ## Review panels and saved teams
 
 **TL;DR** Run `hco demo --panel` for a fresh managed team with Gemini Neon as chair, Codex and a separate Claude reviewer. To make `hco demo` sufficient, save the settings below once. With no settings the single Codex reviewer remains the default.
@@ -214,6 +250,10 @@ A new feature can take coordination from the profile. Changing an existing featu
 | `hco demo --extend-review plan 1` | Allow one extra planning round for this feature |
 | `hco demo --accept-final` | Accept the last reviewed implementation with open findings |
 | `hco demo --extend-review final 2` | Allow two extra rounds in the current final review |
+| `hco demo -P earlier` | [Brief the lead from an earlier feature](#bring-in-history-from-earlier-features) |
+| `hco demo --phase-status` | Inspect [phase closure](#phase-closure) and outstanding work |
+| `hco demo --proposals [P1]` | Read all deferred ideas or one proposal, even after shutdown |
+| `hco demo --start-proposal P1 --as demo-p2` | Prepare a linked planning feature after confirmation |
 | `hco demo --reviews` | Refresh the review index and print its path |
 | `hco -r` | Pick a stopped feature by number, then press Enter twice to confirm permanent deletion |
 | `hco demo --remove` | Skip the picker and press Enter twice to permanently delete `demo` |
@@ -373,7 +413,7 @@ At the number prompt, press Enter with no selection to cancel. After you select 
 
 **TL;DR** The team shares one `PLAN.md`. The lead can run independent tasks in parallel. Tasks with dependencies wait until their prerequisites are ready.
 
-The lead drafts the plan and asks the assigned reviewer or panel for a critique. After the plan passes review or you [accept outstanding findings](#resolve-a-blocked-plan), and after any separate approvals, the lead can assign each task to a fresh Claude worker in a **Git worktree**, a separate checkout of the same repository. The lead integrates and tests the changes, then the lead and reviewers independently check the same result. After reporting the outcome and a check you can run, the lead waits for your next request.
+The lead drafts the plan and asks the assigned reviewer or panel for a critique. After the plan passes review or you [accept outstanding findings](#resolve-a-blocked-plan), and after any separate approvals, the lead can assign each task to a fresh Claude worker in a **Git worktree**, a separate checkout of the same repository. The lead integrates and tests the changes, then the lead and reviewers independently check the same result. On a new feature, the lead then [closes the phase](#phase-closure), reports the outcome and gives you a check to run.
 
 [Limit workers](#limit-parallel-workers) · [Set review rounds](#set-review-rounds) · [Read review history](#read-the-review-history) · [Unattended permissions](#optional-unattended-permissions)
 
@@ -399,7 +439,7 @@ After approval and once dependencies are met, the lead can send a task to an exi
 hco demo --worker A /absolute/path/to/worktree
 ```
 
-A worker receives the plan path and revision in a fresh session. The launcher checks the worktree and active windows for that feature. Beyond the [configured review checks](#set-review-rounds), approvals, dependencies and completion reporting rely on agent instructions. The launcher does not enforce permissions or isolate filesystem access. Coordinate overlapping edits across features. The launcher disables HCOM workspace auto-trust and requests that the Codex workspace-write network override stay disabled.
+A worker receives the plan path and revision in a fresh session. The launcher checks the worktree and active windows for that feature. HCO checks review and phase state before dispatch. It relies on agents to report checks accurately and respect dependencies and separate approvals. The launcher does not enforce permissions or isolate filesystem access. Coordinate overlapping edits across features. The launcher disables HCOM workspace auto-trust and requests that the Codex workspace-write network override stay disabled.
 
 ## Limit parallel workers
 
@@ -586,6 +626,33 @@ On single-Codex teams the lead runs `hco demo --record-review` after each exchan
 On panel teams, HCO derives the panel verdict from the saved results and checks the managed request, reply, revision, seat identities and confirmations. `--reviews` can rebuild a missing `reviews/panel/<stage>/<request-event>/CRITIQUE.md` from the archive. The [design notes](docs/review-panel-plan.md) describe the trade-offs and planned live evaluation.
 
 **Proposed workflow.** The [scope-based review plan](docs/review-convergence-plan.md) describes how future rounds could separate first-run blockers from owned follow-ups. The backlog and qualified approval label are planned features.
+
+## Phase closure
+
+**TL;DR** New features pause after final approval or explicit final acceptance. The lead records outstanding evidence, closes the phase and waits. Answering a question about future work only updates the proposal.
+
+```text
+ACTIVE ── final review clears ──> CLOSING
+                                    │
+                               handoff saved
+                                    ↓
+                                  CLOSED
+                                    ├─ Discuss P1 → save answer, stay closed
+                                    └─ Start P1   → separate planning task
+```
+
+```bash
+hco demo --phase-status
+hco demo --proposals P1
+hco demo --start-proposal P1 --as demo-p2
+hco demo-p2
+```
+
+The first two commands only inspect saved work. The third asks for one Enter in your terminal and creates a linked feature. After the last command, ask the new lead to plan P1. The completed feature keeps its own approval history. `--stop` only ends sessions.
+
+**Older features** keep their existing behavior. Review `--phase-status`, save drafts and pending decisions, reconcile outstanding work and [stop the team](#stop-a-team). Run `hco demo --adopt-phase` before a fresh launch. For a legacy feature moving to a panel, launch with `hco demo --coordination managed --panel` and reconcile imported messages. HCO preserves customized protocols. See the [handoff guide](docs/phase-closure-plan.md) for agent commands, migration and recovery.
+
+HCO blocks its own worker launches, new reviews and managed work claims during closure. Agents with direct shell access still need to follow the [protocol](templates/PROTOCOL.md#phase-closure).
 
 ## Optional unattended permissions
 
