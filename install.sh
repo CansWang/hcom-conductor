@@ -37,7 +37,7 @@ probe() {
 
 check_source() {
     local dir=$1 origin
-    if [[ ! -d $dir/.git || ! -x $dir/hcom-project || ! -f $dir/templates/PROTOCOL.md ||
+    if [[ ! -d $dir/.git || ! -x $dir/hcom-project || ! -f $dir/hco_panel.py || ! -f $dir/templates/PROTOCOL.md ||
           ! -f $dir/templates/PLAN.template.md || ! -f $dir/templates/README.md ]]; then
         fail "Expected a complete HCOM Conductor checkout at $dir. Existing files will be preserved."
         return

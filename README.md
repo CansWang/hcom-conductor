@@ -1,18 +1,18 @@
 # HCOM Conductor
 
-**TL;DR** HCOM Conductor (`hco`) is a command-line tool that gives each feature in your Git repository its own team of coding agents. Claude Code leads the work, Codex reviews the plan and the result, and fresh Claude Code workers handle individual tasks.
+**TL;DR** HCOM Conductor (`hco`) is a command-line tool that gives each feature in your Git repository its own team of coding agents. Claude Code leads the work, Codex or a [review panel](#review-panels-and-saved-teams) reviews the plan and the result, and fresh Claude Code workers handle individual tasks.
 
 Run `hco demo` to open a team that waits for your first task. You can talk to any agent directly. [HCOM](https://github.com/aannoo/hcom) carries messages between agents, and **tmux** keeps their terminal windows running when you disconnect.
 
-[Install](#one-line-install) · [Try it](#try-it-in-a-repository) · [Common commands](#common-commands) · [Saved features](#list-and-remove-saved-features) · [Planning recovery](#resolve-a-blocked-plan) · [Final review recovery](#resolve-a-blocked-final-review) · [Browse reviews](#read-the-review-history)
+[Install](#one-line-install) · [Try it](#try-it-in-a-repository) · [Gemini and review panels](#review-panels-and-saved-teams) · [Launch profiles](#launch-profiles) · [Common commands](#common-commands) · [Saved features](#list-and-remove-saved-features) · [Planning recovery](#resolve-a-blocked-plan) · [Final review recovery](#resolve-a-blocked-final-review) · [Browse reviews](#read-the-review-history)
 
 ```mermaid
 sequenceDiagram
     accTitle: From a feature request to a reviewed change
-    accDescr: The Claude Code lead asks Codex to critique the plan, escalates blocked plans to the user, assigns authorized tasks to Claude workers, integrates their changes, and reviews the result independently with Codex before reporting back to you.
+    accDescr: The Claude Code lead asks the reviewer or panel to critique the plan, escalates blocked plans to the user, assigns authorized tasks to Claude workers, integrates their changes, and reviews the result independently with the same reviewers before reporting back to you.
     actor U as You
     participant L as Claude Code lead
-    participant C as Codex reviewer
+    participant C as Reviewer or panel
     participant W as Claude workers
     U->>L: Give a task
     L->>C: Share the plan
@@ -33,7 +33,7 @@ sequenceDiagram
     L-->>U: Report outcome and checks
 ```
 
-Both the lead and Codex review the integrated changes independently. If either finds a problem, the lead coordinates fixes and another review. If problems remain at the review limit or the team needs your approval, the lead reports what’s blocking progress.
+The lead and the assigned reviewers inspect the integrated changes independently. If they find a problem, the lead coordinates fixes and another review. If problems remain at the review limit or the team needs your approval, the lead reports what’s blocking progress.
 
 ## Try it in a repository
 
@@ -43,7 +43,7 @@ Both the lead and Codex review the integrated changes independently. If either f
 hco demo
 ```
 
-`demo` is a feature name you choose. A fresh team **waits for your instructions**. You land in the Claude Code lead’s window, with Codex and the HCOM dashboard in their own windows.
+`demo` is a feature name you choose. A fresh team **waits for your instructions**. You land in the Claude Code lead’s window. The default team has a Codex reviewer and the HCOM dashboard in separate windows. A configured panel adds one window per reviewer in place of the single reviewer.
 
 For a first task, type this in Claude Code.
 
@@ -53,6 +53,127 @@ Press **Ctrl+b**, release, then press **w** to pick a window or **d** to detach.
 
 First launch creates a Git-ignored folder at `.hcom-local/demo/` for the plan, progress, reviews and message history. Each feature name gets its own folder. If needed, HCO adds `/.hcom-local/` to the repository’s `.gitignore`.
 
+## Review panels and saved teams
+
+**TL;DR** Run `hco demo --panel` for a fresh managed team with Gemini Neon as chair, Codex and a separate Claude reviewer. To make `hco demo` sufficient, save the settings below once. With no settings the single Codex reviewer remains the default.
+
+### Gemini through Antigravity
+
+**TL;DR** `agy` is the Antigravity command-line client. Install it and sign in separately if you want a Gemini reviewer. HCO uses the direct Gemini model you select. The default for an `agy` seat is `gemini-4-neon-xhigh`.
+
+**Every fresh team that includes Gemini requires the [latest stable Antigravity CLI](https://github.com/google-antigravity/antigravity-cli/releases/latest).** HCO uses `curl` to check [Google's GitHub release endpoint](https://api.github.com/repos/google-antigravity/antigravity-cli/releases/latest) once per launch. The installed version must match exactly. HCO checks the local version again before creating the team. Saved profiles, custom reviewer lists and `--yolo` follow the same rule.
+
+If the version differs, HCO shows both versions and stops. Run `agy update` if behind, then check `agy --version` and retry. If GitHub is unreachable, rate-limited or returns unverifiable release details, HCO stops without using a cached result. Retry later or explicitly select a team without Gemini. Reattaching, listing and stopping a running team require no release lookup. HCO never updates clients automatically.
+
+> **Disk-write warning.** HCO also enforces a hard minimum of **1.5.31**. Older builds could repeatedly rewrite a growing background task log, causing excessive writes and accelerated solid-state drive (SSD) wear. Save work and restart old clients after updating. This launch check cannot change an already running process or guarantee future releases are free of defects. See [Google's fix information](https://discuss.ai.google.dev/t/bug-severe-ssd-write-amplification-background-task-logs-task-log-truncated-via-o-trunc-and-rewritten-in-full-every-second-agy-1-5-30-language-server-2-40-0/213749) and [the original report](https://github.com/google-antigravity/antigravity-cli/issues/1641).
+
+After checking the version, use `agy models` to find an available direct model and `hcom agy --help` to check HCOM support. HCO checks the adapter, required flags and requested model before starting the team. If a prerequisite fails, it stops without silently choosing a different model.
+
+Choose one of these examples for a fresh feature. The first reviewer listed chairs the panel and also tests the work. The Claude reviewer has a separate session from the Claude lead.
+
+```bash
+hco demo --panel                              # Gemini chair, Codex, independent Claude
+hco demo --reviewers agy                      # Gemini alone
+hco demo --reviewers codex,agy                # Codex chairs, Gemini reviews
+hco demo --panel --agy-model gemini-4-neon-xhigh
+hco demo --reviewers codex,claude --no-yolo   # no Antigravity needed
+```
+
+The panel uses [managed coordination](#managed-coordination). For a stopped legacy feature, explicitly select `hco demo --coordination managed --panel`. Reconnecting to a running feature preserves its original reviewers. The [agent protocol](templates/PROTOCOL.md#review-panel) explains how to handle each step.
+
+### Save the team
+
+**TL;DR** Save your preferred roster once, then start with `hco demo`. The optional TOML configuration (Python 3.11+) lives in `.hcom-local/team.toml` for this checkout or `.hcom-local/demo/team.toml` for just one feature. Use `hco demo --init` to create the private directories first. Keep each file owned by you and private (`chmod 600`). HCO refuses linked, tracked or group/other-writable settings. Change the sample's `yolo` to `true` only in an externally isolated environment.
+
+```toml
+version = 1
+yolo = false
+
+[review]
+reviewers = ["agy", "codex", "claude"]
+chair = "agy"
+agy_model = "gemini-4-neon-xhigh"
+```
+
+**When saved YOLO is on**, every fresh launch asks twice. Press Enter twice to enable it. Answer `no` or `n` at either prompt to start normally for this run. Use `hco demo --no-yolo` to skip both prompts and start normally. No answer changes the file. Reconnecting inherits the running team's permissions. See [permission effects](#optional-unattended-permissions).
+
+The feature file overrides the checkout settings. Each file needs `version = 1`. Omit the review table to inherit it, or replace the whole table. Launch flags override the roster and model for one run. Review your existing local protocol for conflicting role or round limits. HCO preserves local templates.
+
+```text
+Lead request  ->  independent drafts  ->  shared test assignments
+                                                |
+Lead response <-  one CRITIQUE.md     <-  proposals, dissent and confirmations
+```
+
+### Follow a panel review
+
+**TL;DR** The lead receives one linked summary for the entire panel in each planning or implementation round. The full `CRITIQUE.md` includes a joint recommendation, priorities, trade-offs, verification steps and any dissent. Confirming that the critique represents a reviewer accurately is separate from voting to approve.
+
+The [panel workflow](templates/PROTOCOL.md#review-panel) applies to both stages. Each reviewer's private first pass stays out of ordinary peer status until everyone submits. All seats confirm the same joint recommendation. Any open blocker, CHANGES vote or unanswered challenge keeps the panel verdict at CHANGES. The lead independently assesses the revision and receives one summary with the report path. One recorded exchange counts as one round.
+
+```bash
+hco demo -l                    # roster, model, status and review progress
+hco demo -v agy                # Gemini window, whether chair or member
+hco demo --codex               # Codex reviewer, if assigned
+hco demo -v review-claude      # Claude reviewer in the default three-seat panel
+hco demo --claude              # implementation lead
+hco demo --panel-action status # pending steps and dependencies
+```
+
+Open the [archived critique](#read-the-review-history) for detailed evidence. From an operator terminal, `hco demo --panel-action status` shows the saved attempt. Use `--panel-action wake` to remind reviewers after a missed notice. If an identity or revision changed, preserve the evidence with `--panel-action cancel`, reconcile outstanding inbox items and have the lead send a fresh request. Cancellation does not spend a round. A partial team must be reconciled before a fresh launch. No automatic provider substitution.
+
+## Launch profiles
+
+**TL;DR** Save team defaults in `.hcom-local/team.toml`. To use a different file for one fresh start, run `hco demo --config heavy.toml`. Explicit options win anywhere on the command line.
+
+Save this example as `.hcom-local/heavy.toml` and run `chmod 600 .hcom-local/heavy.toml`. Use Python 3.11 or later for profiles. Each setting except `version = 1` is optional. Omit the entire review table for a single Codex reviewer.
+
+```toml
+version = 1
+yolo = false
+max_workers = 6
+plan_reviews = 3
+final_reviews = 3
+coordination = "managed"
+
+[context]
+mode = "assist"
+prepare_threshold = 65
+interval = 30
+
+[review]
+reviewers = ["agy", "codex", "claude"]
+chair = "agy"
+agy_model = "gemini-4-neon-xhigh"
+```
+
+These two alternatives both give the same team two worker slots and normal permissions.
+
+```bash
+hco demo --config heavy.toml -j 2 --no-yolo
+hco demo -j 2 --no-yolo --config heavy.toml
+```
+
+The next fresh launch with `heavy.toml` gets six slots again. Use `hco demo -l` to see the profile, launch overrides and live settings. Reconnect with `hco demo`. Editing a profile while the team runs affects future starts only.
+
+| Setting | Override | Allowed values |
+| --- | --- | --- |
+| `max_workers` | `-j` or `--max-workers` | Integer ≥ 0. Zero pauses new workers |
+| `plan_reviews`, `final_reviews` | `-p` or `--plan-reviews`, `-f` or `--final-reviews` | Positive required rounds within the repository limit |
+| `context.mode` | `--context` | `off`, `observe`, `assist`, `auto` |
+| `context.prepare_threshold` | `--prepare-threshold` | 1–100 percent |
+| `context.interval` | `--context-interval` | 1–3600 seconds |
+| `coordination` | `--coordination` | `managed` or `legacy` |
+| `review.reviewers`, `review.chair` | `--reviewers` or `--panel` | First command-line seat chairs. A configured Gemini model applies while `agy` remains on the panel |
+| `review.agy_model` | `--agy-model` | Direct model from `agy models` |
+| `yolo` | `--yolo` or `--no-yolo` | Boolean. A saved true still asks twice with `--yolo`. Answer no at either prompt to start normally |
+
+**Which file wins?** Without `--config`, the feature's `demo/team.toml` overrides the checkout's `team.toml` field by field, including individual context values. A feature review table replaces the entire checkout review table. With `--config`, HCO reads only that one file. Give a plain filename inside `.hcom-local/` even from a subdirectory. Missing explicit files, unsafe files and invalid settings stop launch. Unspecified fields use saved feature settings where available, then built-in defaults.
+
+**What persists?** On a profile launch, worker limits, review counts and context options, including command-line overrides, apply to that run. HCO keeps a private `launch.json` for the team and retains its review requirements for inspection after shutdown. Fresh launches use the saved baseline again. To change persistent values, use `--init` with explicit flags, or update the worker cap or context settings live. Launches without any TOML file retain their existing persistence rules. No command rewrites your TOML.
+
+A new feature can take coordination from the profile. Changing an existing feature's coordination is a durable migration that requires an explicit `--coordination` choice on a fresh start. Keep tasks, review decisions, worker launches, shutdown and removal as explicit commands. Use `--config` only to start a team.
+
 ## Common commands
 
 **TL;DR** Run `hco -l` to see all saved features in this checkout. Add a name, as in `hco demo -l`, to see one running team’s windows and progress.
@@ -61,7 +182,10 @@ First launch creates a Git-ignored folder at `.hcom-local/demo/` for the plan, p
 | --- | --- |
 | `hco -l` | List saved features, including stopped teams |
 | `hco demo` | Reconnect to `demo` or open a fresh team that waits for your task |
+| `hco demo --config heavy.toml` | Start with a named [launch profile](#launch-profiles) |
 | `hco demo -l` | Show windows, coordination, worker slots and review progress |
+| `hco demo --stop --dry-run` | Check whether [shutdown](#stop-a-team) is safe without sending any keys |
+| `hco demo --stop` | Exit this team's agents and dashboard, preserving saved work |
 | `hco demo --inbox list` | Inspect [managed coordination](#managed-coordination) |
 | `hco demo --context assist --prepare-threshold 70` | [Request checkpoints](#manage-context-pressure) at 70% usage |
 | `hco demo --prepare-threshold 65` | Change this feature’s threshold while agents run |
@@ -89,7 +213,7 @@ curl -fsSL https://raw.githubusercontent.com/CansWang/hcom-conductor/main/instal
 
 This executes the [installer](install.sh) from the main branch. To check without installing, replace `| bash` with `| bash -s -- --check`. To review the script locally first, download it, inspect it and run `bash install.sh --check`.
 
-The installer checks dependencies first. If any are missing or broken, it stops and suggests fixes. Rerun the command after fixing them. Sign in to Claude Code and Codex separately, then [try your first task](#try-it-in-a-repository).
+The installer checks the base dependencies first. Gemini teams also need [Antigravity](#gemini-through-antigravity), checked separately at launch. TOML profiles require Python 3.11+. If any are missing or broken, it stops and suggests fixes. Rerun the command after fixing them. Sign in to Claude Code and Codex separately, then [try your first task](#try-it-in-a-repository).
 
 <details>
 <summary>Install location, shell settings and updates</summary>
@@ -115,6 +239,22 @@ hco test-guide "Find the test commands for this repository. Ask Codex to verify 
 ```
 
 Reopen that feature with `hco test-guide`. Give follow-up instructions directly to the lead.
+
+## Stop a team
+
+**TL;DR** Run the check from another terminal in the same checkout. **Every worker in this feature must exit first**, even an idle worker. Confirmations cannot override that rule. Other features can keep running.
+
+```bash
+hco demo --stop --dry-run
+hco demo --stop
+hco -l
+```
+
+1. Save the team's progress and worker reports. Shut down any remaining workers in their own clients. Clear or save unsent input. The dry run reports activity and warnings without requesting exits.
+2. With zero workers and idle agents, `--stop` proceeds immediately. Active or uncertain clients, unread or held messages, unfinished managed deliveries, pending recovery and unrecorded jobs trigger a warning. Check the feature name, then **press Enter once** to stop or **Ctrl+C** to cancel. Typed text or closed input also cancels.
+3. HCO checks the team again under the worker launch lock. It requests native exits (Ctrl+D twice for each coding client, once for the dashboard) in reviewer, lead, dashboard order. The background monitor exits when the team ends. The saved feature, messages, reports and review history remain available. Repeating `--stop` on a stopped team is harmless.
+
+HCO cannot see every detached job or prevent a person typing at the same instant. Avoid using the panes during shutdown. Unverified identities, extra or shared panes, unsent text and worker presence block shutdown. If activity changes or a client does not exit within 15 seconds, HCO halts without force-killing anything. Some windows may already have closed. Inspect the rest with `hco demo -l` and exit manually if needed. Use `hco demo` later to start a fresh team. [Removal](#list-and-remove-saved-features) deletes saved state.
 
 ## Managed coordination
 
@@ -172,7 +312,7 @@ hco demo -l                                        # see usage, age and pending 
 hco demo --context off                             # stop the monitor, keep the team
 ```
 
-Settings persist per feature. New teams and older teams without saved settings use `assist` at 65%. HCO preserves saved modes, including `off` and `observe`, and custom percentages. For a team already running during an upgrade, reopen it with `hco demo` or run `hco demo --context assist` to enable monitoring without attaching. Listing or viewing a team does not enable monitoring. Use `--init` with any of these settings to preconfigure a stopped team. Updating a running team returns without attaching or switching windows. New agents get startup guidance. Existing agents receive instructions in the first request. Customized local templates stay intact.
+Outside a [profile launch](#launch-profiles), settings persist per feature. New teams and older teams without saved settings use `assist` at 65%. HCO preserves saved modes, including `off` and `observe`, and custom percentages. For a team already running during an upgrade, reopen it with `hco demo` or run `hco demo --context assist` to enable monitoring without attaching. Listing or viewing a team does not enable monitoring. Use `--init` with any of these settings to preconfigure a stopped team. Updating a running team returns without attaching or switching windows. New agents get startup guidance. Existing agents receive instructions in the first request. Customized local templates stay intact.
 
 | Mode | What happens |
 | --- | --- |
@@ -216,7 +356,7 @@ At the number prompt, press Enter with no selection to cancel. After you select 
 
 **TL;DR** The team shares one `PLAN.md`. The lead can run independent tasks in parallel. Tasks with dependencies wait until their prerequisites are ready.
 
-The lead drafts the plan and asks Codex for a critique. After the plan passes review or you [accept outstanding findings](#resolve-a-blocked-plan), and after any separate approvals, the lead can assign each task to a fresh Claude worker in a **Git worktree**, a separate checkout of the same repository. The lead integrates and tests the changes, then both original sessions review the same result. After reporting the outcome and a check you can run, the lead waits for your next request.
+The lead drafts the plan and asks the assigned reviewer or panel for a critique. After the plan passes review or you [accept outstanding findings](#resolve-a-blocked-plan), and after any separate approvals, the lead can assign each task to a fresh Claude worker in a **Git worktree**, a separate checkout of the same repository. The lead integrates and tests the changes, then the lead and reviewers independently check the same result. After reporting the outcome and a check you can run, the lead waits for your next request.
 
 [Limit workers](#limit-parallel-workers) · [Set review rounds](#set-review-rounds) · [Read review history](#read-the-review-history) · [Unattended permissions](#optional-unattended-permissions)
 
@@ -255,7 +395,7 @@ hco demo --init -j 0    # Pause new workers without attaching
 hco demo --init -j 2    # Allow up to two workers again
 ```
 
-The setting stays in `.hcom-local/demo/max-workers`. Reducing it leaves existing workers running. A worker still occupies a slot while idle. Preserve its output and exit the session when done. The lead, reviewer and dashboard use no worker slots.
+The saved cap lives in `.hcom-local/demo/max-workers`. A [profile launch](#launch-profiles) can override it for one run. Reducing it leaves existing workers running. A worker still occupies a slot while idle. Preserve its output and exit the session when done. The lead, all reviewers and the dashboard use no worker slots.
 
 Conductor checks both the feature cap and the total number of workers across features on the same tmux server. The second ceiling uses the launching process's allowed logical processors and any visible Linux cgroup v2 CPU quotas, rounded down with at least one slot. These are session counts. They do not limit threads inside a worker, account for other programs, or cover independent tmux servers.
 
@@ -269,11 +409,11 @@ If either limit is full, `--worker` exits with an explanation. The lead tracks p
 hco demo -p 2 -f 3 -j 2
 ```
 
-Use `-p` (`--plan-reviews`) and `-f` (`--final-reviews`) independently. Each defaults to one and accepts positive integers. Either flag turns on recorded checks for both stages. Settings persist per feature under `.hcom-local/demo/reviews/required.json`. Omitted settings keep their saved values. Exit the team before changing them. Use `--init` to save settings without starting agents. A checkout can set a limit per stage in `.hcom-local/.review-limit`. You can grant extra rounds for either stage of one feature without changing this file.
+Use `-p` (`--plan-reviews`) and `-f` (`--final-reviews`) independently. Each defaults to one and accepts positive integers. Either flag turns on recorded checks for both stages. Outside a [profile launch](#launch-profiles), settings persist per feature under `.hcom-local/demo/reviews/required.json`. Omitted settings keep their saved values. Exit the team before changing them. Use `--init` to save settings without starting agents. A checkout can set a limit per stage in `.hcom-local/.review-limit`. You can grant extra rounds for either stage of one feature without changing this file.
 
-Each round includes the lead's assessment and a distinct Codex response to a linked review request. Both `CHANGES` and `APPROVED` count as completed rounds. Early approval still requires the remaining rounds.
+Each round includes the lead's assessment and one linked reply from Codex or the whole panel. Three panel members still count as one round. Both `CHANGES` and `APPROVED` count as completed rounds. Early approval still requires the remaining rounds.
 
-The **minimum** is the number of rounds you require. The **ceiling** is where the team stops to ask you for a decision if the stage is still blocked. Planning and final review each default to a ceiling of three rounds. A lower repository limit brings escalation forward. A higher required count raises that stage’s ceiling to its minimum. For example, with `-p 2` and the default ceiling, the team can proceed after two rounds if both reviewers approve the current plan. If they request changes, the team has one more round before escalation.
+The **minimum** is the number of rounds you require. The **ceiling** is where the team stops to ask you for a decision if the stage is still blocked. Planning and final review each default to a ceiling of three rounds. A lower repository limit brings escalation forward. A higher required count raises that stage’s ceiling to its minimum. For example, with `-p 2` and the default ceiling, the team can proceed after two rounds if the lead and reviewer or panel approve the current plan. If they request changes, the team has one more round before escalation.
 
 ```sh
 hco demo -l                       # recorded progress in a running team
@@ -283,7 +423,7 @@ hco demo --check-reviews final    # includes the plan check
 
 The lead runs the checks before and after each review. A check prints the current revision and exits with a nonzero status while blocked. The planning revision identifies PLAN.md. The final revision also covers the Git index, tracked changes and non-ignored untracked files. Ignored artifacts and changes inside submodules need separate evidence. A new planning round resets final progress.
 
-The launcher checks saved verdicts before starting a worker when you set either review count or when a record exists. The lead must check the final result before reporting completion.
+The launcher checks saved verdicts before starting a worker when using a panel, when you set either review count or when a record exists. The lead must check the final result before reporting completion.
 
 ## Resolve a blocked plan
 
@@ -297,7 +437,14 @@ Run `hco demo --check-reviews plan` to see the current revision, number of compl
 | Extend | `hco demo --extend-review plan 1` | Adds one available planning round at the ceiling. Replace 1 with any positive count. The plan stays `BLOCKED` until accepted or approved. |
 | Pause | Leave the decision pending | Preserves the plan, findings and review history. |
 
-For either command, check that the displayed Git commit is the intended base. Type the displayed 12-character plan prefix, a space and a description of the open findings. For example, if the prefix were `abc123def456`, you could enter `abc123def456 Check timeout handling and retry counts`. A blank line cancels. HCO rechecks the plan, commit and review history before saving.
+For either command, check the feature and the proposed change. **Press Enter once to confirm** or **Ctrl+C to cancel**. Typed text or closed input also cancels. HCO records the revision and findings automatically. If the plan changed after review, HCO labels the earlier findings and shows the current revision. It rechecks the plan, commit and review history before saving.
+
+For example, running `hco demo --extend-review plan 2` at round three ends with this prompt.
+
+```text
+Review limit for demo (plan): 3 → 5 rounds.
+Press Enter to confirm or Ctrl+C to cancel:
+```
 
 An extension allows more reviews across revisions of this feature. You can still accept the plan during an extension. The minimum counts, final review limit and other features stay unchanged.
 
@@ -341,7 +488,7 @@ For example, if the third review requests changes, read the unresolved findings 
 | Extend | `hco demo --extend-review final 2` | Raises the current ceiling from three to five. The lead may coordinate fixes and request another review. The check stays blocked until both reviewers approve or you accept the reviewed result. |
 | Pause | Leave the decision pending | The team waits with its evidence intact. |
 
-Confirm the displayed commit and type the first 12 characters of the **final revision**, a space and the remaining findings. A blank line cancels. Ask the lead to resume and rerun `hco demo --check-reviews final`. The decision does not trigger a message, push or deployment.
+Check the displayed action and latest findings. **Press Enter once to confirm** or **Ctrl+C to cancel**. HCO saves the revision and findings automatically after rechecking the implementation, commit and review history. Ask the lead to resume and rerun `hco demo --check-reviews final`. The decision does not trigger a message, push or deployment.
 
 - If the implementation changed after the latest review, request another review before accepting. Extend first if no rounds remain. HCO checks the plan, Git index, tracked edits and non-ignored untracked files. Ignored files and submodule contents still need separate checks.
 - A different commit, a changed final revision or a later final round invalidates final acceptance. A new planning round or planning decision starts a fresh final review with its own original ceiling. Earlier evidence remains available through `hco demo --reviews`.
@@ -405,16 +552,23 @@ reviews/
     round-02.md
   final/
     round-01.md
+  panel/
+    plan/<request-event>/CRITIQUE.md
+    final/<request-event>/CRITIQUE.md
   rounds.jsonl              saved exchanges used to rebuild the pages
   decisions.jsonl           separate user decisions, when present
-  required.json             present when you set review counts
+  required.json             persistent review counts, when configured
 ```
 
 Run `hco demo --reviews` to refresh the index, restore missing round pages and print the index path without starting agents. HCO preserves existing round pages. A revised plan marks earlier final rounds as superseded and keeps their original numbers. Older records without full text label the missing sections explicitly.
 
-Each page shows the original request, Codex comments, the Claude lead's independent assessment, its response to each finding, resolutions and open issues, both verdicts, the reviewed revision and the two HCOM message numbers. Later rounds document follow-up fixes. The records stay in this checkout's Git-ignored feature directory.
+Each page shows the original request, Codex comments or the confirmed panel critique, the Claude lead's independent assessment, its response to each finding, resolutions and open issues, both verdicts, the reviewed revision and the two HCOM message numbers. Later rounds document follow-up fixes. The records stay in this checkout's Git-ignored feature directory.
 
-The lead runs `hco demo --record-review` after each exchange. It accepts one JSON object on standard input with `stage` (`plan` or `final`), `revision`, integer HCOM message event IDs `request` and `reply`, verdicts `lead` and `codex` (each `APPROVED` or `CHANGES`), and nonempty text fields `assessment`, `response` and `resolution`. HCO copies both messages from this feature's HCOM database and refuses missing messages. It trusts the lead to cite the correct exchange and report accurate verdicts. Recording depends on the lead running the command.
+On single-Codex teams the lead runs `hco demo --record-review` after each exchange. It accepts one JSON object on standard input with `stage` (`plan` or `final`), `revision`, integer HCOM message event IDs `request` and `reply`, verdicts `lead` and `codex` (each `APPROVED` or `CHANGES`), and nonempty text fields `assessment`, `response` and `resolution`. HCO copies both messages from this feature's HCOM database and refuses missing messages. It trusts the lead to cite the correct exchange and report accurate verdicts. Recording depends on the lead running the command.
+
+On panel teams, HCO derives the panel verdict from the saved results and checks the managed request, reply, revision, seat identities and confirmations. `--reviews` can rebuild a missing `reviews/panel/<stage>/<request-event>/CRITIQUE.md` from the archive. The [design notes](docs/review-panel-plan.md) describe the trade-offs and planned live evaluation.
+
+**Proposed workflow.** The [scope-based review plan](docs/review-convergence-plan.md) describes how future rounds could separate first-run blockers from owned follow-ups. The backlog and qualified approval label are planned features.
 
 ## Optional unattended permissions
 
@@ -424,13 +578,13 @@ The lead runs `hco demo --record-review` after each exchange. It accepts one JSO
 hco demo -j 2 --yolo
 ```
 
-This starts an idle team with a two-worker cap. The Claude Code lead and later Claude workers get [`--dangerously-skip-permissions`](https://code.claude.com/docs/en/cli-reference). The reviewer gets [Codex's `--dangerously-bypass-approvals-and-sandbox`](https://developers.openai.com/codex/cli/reference/), also called `--yolo`. Login, first-use or trust prompts may still appear. Required project approvals and task boundaries still apply.
+This starts an idle team with a two-worker cap. The Claude Code lead and later Claude workers get [`--dangerously-skip-permissions`](https://code.claude.com/docs/en/cli-reference). The independent Claude reviewer also skips checks. Antigravity gets [its native `--dangerously-skip-permissions`](https://antigravity.google/docs/cli/reference/). Codex gets [Codex's `--dangerously-bypass-approvals-and-sandbox`](https://developers.openai.com/codex/cli/reference/), also called `--yolo`. Login, first-use or trust prompts may still appear. Required project approvals and task boundaries still apply.
 
-Check `hco demo -l` for the active mode. Detaching preserves it. A running team cannot switch modes. Exit the entire team and launch without `--yolo` to restore your normal tool settings. Conductor never saves this choice in the feature folder.
+Check `hco demo -l` for the active mode. Detaching preserves it. A running team cannot switch modes. Exit the team and launch with `--no-yolo` for normal tool settings. HCO never writes command-line overrides into your TOML files.
 
 ## Verification
 
-**TL;DR** Run the local integration tests with real Git and tmux. Stand-ins replace HCOM and both agents, so the tests do not use agent accounts.
+**TL;DR** Run the local integration tests with real Git and tmux. Stand-ins replace HCOM and the agent clients, so the tests do not use agent accounts.
 
 ```bash
 python3 -B -m unittest discover -s tests -v

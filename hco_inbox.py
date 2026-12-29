@@ -14,6 +14,7 @@ import sys
 import hco_context as context
 
 VERSION = "managed-v1"
+PANEL_VERSION = "managed-panel-v1"
 LIMIT = 1048576
 OPEN = "state NOT IN ('PROCESSED','CANCELLED','SUPERSEDED','FAILED')"
 SCHEMA = """
@@ -32,7 +33,7 @@ CREATE TABLE IF NOT EXISTS checkpoints (
     owner TEXT, stamp REAL, checkpoint TEXT, PRIMARY KEY(owner,stamp));
 """
 JOIN = " FROM deliveries JOIN messages USING(id) "
-ROLE = r"(?:lead|review|work-[A-Za-z0-9][\w-]{0,62})"
+ROLE = r"(?:lead|review(?:-agy|-claude|-codex)?|work-[A-Za-z0-9][\w-]{0,62})"
 
 
 def live(target):
@@ -40,9 +41,9 @@ def live(target):
     result = sp.run(["tmux", "show-environment", "-t", target, "HCO_COORDINATION"],
                     capture_output=True, text=True, timeout=5)
     marker = result.stdout.strip().partition("=")[2] or "legacy"
-    if marker not in ("legacy", VERSION):
+    if marker not in ("legacy", VERSION, PANEL_VERSION):
         raise ValueError("Unsupported team coordination version")
-    return marker == VERSION
+    return marker in (VERSION, PANEL_VERSION)
 
 
 def private(folder):
@@ -103,6 +104,8 @@ def configure(folder, requested, new=False):
         if mode == "managed":
             mode = VERSION
         if requested or not exists:
+            if mode == "legacy" and get(db, "panel/current") not in (None, "null"):
+                raise ValueError("Resolve the active panel before switching to legacy")
             if mode == "legacy" and (db.execute("SELECT 1 FROM deliveries WHERE " + OPEN).fetchone()
                                      or get(db, "gap")):
                 raise ValueError("Reconcile outstanding inbox work before switching to legacy")
@@ -112,9 +115,9 @@ def configure(folder, requested, new=False):
     return mode == VERSION
 
 
-def roster(session):
+def roster(session, *, starting=False):
     result = {}
-    for key, agent in context.members(session).items():
+    for key, agent in context.members(session, starting=starting).items():
         if agent["role"] in result:
             raise ValueError("Ambiguous agent role")
         result[agent["role"]] = (key, agent)
@@ -170,7 +173,7 @@ def import_events(folder, db, agents, historical=False):
                 continue
             msg = json.loads(raw)
             sender = msg.get("from")
-            if sender in ("hco-context", "hco-inbox") and msg.get("sender_kind") == "external":
+            if sender in ("hco-context", "hco-inbox", "hco-panel") and msg.get("sender_kind") == "external":
                 continue
             targets = msg.get("delivered_to")
             if not sender or not isinstance(targets, list) or not isinstance(msg.get("text"), str):
@@ -463,6 +466,7 @@ def sweep(folder, session, team, agents):
         import_events(folder, db, agents)
         if get(db, "gap"):
             return
+        panel_active = get(db, "panel/current") not in (None, "null")
         for owner, agent in agents.values():
             if holds.get(owner) == "recover" and agent.get("status") == "listening" and pending(db, owner):
                 entry = context.read(folder / "context/state.json")["agents"].get(owner, {})
@@ -483,6 +487,9 @@ def sweep(folder, session, team, agents):
             notices.append((agent["name"], cmd))
             db.execute("UPDATE deliveries SET transport='reminded' WHERE id=? AND recipient=?",
                        (mid, row["recipient"]))
+    if panel_active:
+        import hco_panel
+        hco_panel.wake(folder, session, team, agents)
     for name, cmd in set(notices):
         if context.session_key(folder, session) != team:
             return
@@ -492,14 +499,14 @@ def sweep(folder, session, team, agents):
                     "Check existing authorization and evidence before acting.")
 
 
-def command(folder, session, argv, revision):
+def command(folder, session, argv, revision, *, payload=None):
     action, *ids = argv
     if action not in ("list", "show", "send", "retry", "ack", "claim", "complete", "resolve"):
         raise ValueError("Expected list, show, send, retry, ack, claim, complete or resolve")
     if len(ids) != (0 if action in ("list", "send") else 1):
         raise ValueError("Supply exactly one ID except for list and send")
     mid = ids[0] if ids else None
-    data = read_input() if action in ("send", "complete", "resolve") else {}
+    data = payload if payload is not None else read_input() if action in ("send", "complete", "resolve") else {}
     inside = bool(os.environ.get("HCOM_PROCESS_ID"))
     if not inside and action in ("list", "show"):
         with database(folder, readonly=True) as db:
@@ -569,6 +576,19 @@ def command(folder, session, argv, revision):
             reconcile(db, mid, data, agents)
             result = dict(reconciled=mid)
         elif action == "send":
+            if get(db, "panel/enabled") == "yes":
+                if payload is not None:
+                    import hco_panel
+                    attempt = hco_panel.current(db)
+                    if not attempt or not attempt.get("sent") or payload != hco_panel.envelope(attempt):
+                        raise ValueError("Attempt changed before delivery")
+                if role.startswith("review") and payload is None:
+                    raise ValueError("Use --panel-action for panel traffic and the single verified verdict")
+                if any(r.startswith("review") for r in targets):
+                    if data.get("kind") != "review" or not data.get("base"):
+                        raise ValueError("Send a managed review request with base HEAD to the chair")
+                    if get(db, "panel/current") not in (None, "null"):
+                        raise ValueError("Resolve the active panel request first")
             owners = {r: agents[r][0] if r in agents else "" for r in targets}
             if submit(db, data, short_name(agents[role][1]["name"]), key, owners):
                 for dest, agent in starting.items():

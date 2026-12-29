@@ -78,8 +78,15 @@ def locked(path):
         os.close(fd)
 
 
-def settings(path):
-    config = read(path / "settings.json") or DEFAULTS.copy()
+def launch(folder, team):
+    """Only the matching live tmux session may use these temporary settings."""
+    data = read(folder / "launch.json")
+    return data if team and data.get("team") == team else {}
+
+
+def settings(path, team=None):
+    data = launch(path.parent, team) if team else {}
+    config = data.get("context") or read(path / "settings.json") or DEFAULTS.copy()
     if (config.get("mode") not in MODES or type(config.get("threshold")) is not int
             or not 1 <= config["threshold"] <= 100 or type(config.get("interval")) is not int
             or not 1 <= config["interval"] <= 3600):
@@ -87,15 +94,28 @@ def settings(path):
     return config
 
 
-def configure(folder, mode, threshold, interval):
+def context_values(config, mode=None, threshold=None, interval=None):
+    updated = config.copy()
+    for key, value in (("mode", mode), ("threshold", threshold), ("interval", interval)):
+        if value is not None:
+            updated[key] = value
+    return updated
+
+
+def configure(folder, mode, threshold, interval, team=None):
     path = private_dir(folder)
     path.mkdir(mode=0o700, exist_ok=True)
     with locked(path):
-        config = settings(path)
-        for k, v in (("mode", mode), ("threshold", threshold), ("interval", interval)):
-            if v is not None:
-                config[k] = v
+        config = context_values(settings(path), mode, threshold, interval)
         write(path / "settings.json", config)
+        # The caller holds the feature lock. Persist only the deliberate change
+        # to the baseline and keep unrelated profile choices for the live run.
+        if team:
+            snapshot = launch(folder, team)
+            if snapshot:
+                config = context_values(snapshot["context"], mode, threshold, interval)
+                snapshot["context"] = config
+                write(folder / "launch.json", snapshot)
     print(description(config), flush=True)
 
 
@@ -146,7 +166,7 @@ def start(folder, session):
     deadline = time.monotonic() + 7
     while True:
         with locked(path):
-            if settings(path)["mode"] == "off":
+            if settings(path, key)["mode"] == "off":
                 return
             fd = monitor_lock(path)
             if fd is not None:
@@ -175,8 +195,9 @@ def display(folder, session):
     if not path.exists() and not path.is_symlink():
         return
     private_dir(folder)
+    team = session_key(folder, session)
     with locked(path):
-        config = settings(path)
+        config = settings(path, team)
         print(description(config))
         if config["mode"] == "off":
             return
@@ -184,7 +205,7 @@ def display(folder, session):
             print("  Monitor stopped. Reopen the feature to restart.")
             return
         state = read(path / "state.json")
-    if (state.get("team") != session_key(folder, session)
+    if (state.get("team") != team
             or time.time() - state.get("poll", 0) > 2 * config["interval"] + 15):
         print("  Waiting for monitor data. Reopen the feature to restart a stopped monitor.")
         return
@@ -206,15 +227,26 @@ def members(session, *, starting=False):
         pane, dead, name, task = line.split("|", 3)
         if dead == "0":
             panes[pane] = "work-" + task if task else name
+    import hco_panel as panel
+    roles = panel.seats(panel.live(session)["names"])
     result = {}
     for a in json.loads(run("hcom", "list", "--json")):
         ctx = a.get("launch_context") or {}
         role = panes.get(ctx.get("pane_id"))
         name = a.get("name", "")
         tag = a.get("tag")
-        if (not role or tag not in ("lead", "review", "work")
-                or (role != tag if tag != "work" else not re.fullmatch(r"work-[\w-]+", role))
-                or a.get("tool") != ("codex" if tag == "review" else "claude")
+        if not role:
+            continue
+        if role.startswith("work-") and re.fullmatch(r"work-[\w-]+", role):
+            expected = ("work", "claude")
+        elif role == "lead":
+            expected = ("lead", "claude")
+        elif role in roles:
+            client = roles[role]
+            expected = (panel.tag(role), "antigravity" if client == "agy" else client)
+        else:
+            continue
+        if ((tag, a.get("tool")) != expected
                 or not re.fullmatch(re.escape(tag) + r"-[a-zA-Z0-9_]+", name)
                 or not a.get("process_bound") or not ctx.get("process_id")
                 or (not a.get("session_id") and not starting) or a.get("parent_name") or a.get("headless")):
@@ -252,6 +284,8 @@ def latest(agent):
         if start:
             f.readline(TAIL_BYTES)
         lines = f.read(TAIL_BYTES).splitlines()
+    if agent["tool"] == "antigravity" and agent["session_id"] not in filename.parts:
+        return None
     sample = compact = None
     for line in reversed(lines):
         try:
@@ -261,6 +295,19 @@ def latest(agent):
         if not isinstance(r, dict):
             continue
         if agent["tool"] == "claude" and (r.get("sessionId") != agent["session_id"] or r.get("isSidechain")):
+            continue
+        if agent["tool"] == "antigravity":
+            stamp = r.get("created_at") or r.get("timestamp")
+            if r.get("type") == "CHECKPOINT":
+                compact = stamp
+                break
+            if (sample or r.get("type") != "PLANNER_RESPONSE" or not stamp
+                    or "output_tokens" not in r):
+                continue
+            tokens = r.get("input_tokens", 0) + r.get("cache_read_tokens", 0)
+            when = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+            if tokens > 0 and when.tzinfo is not None:
+                sample = (when.timestamp(), tokens)
             continue
         payload = r.get("payload") or {}
         kind = payload.get("type") if isinstance(payload, dict) else None
@@ -416,7 +463,7 @@ def agent_action(folder, session, action):
     key = matches[0]
     revision = plan_id(folder)
     with locked(path):
-        config = settings(path)
+        config = settings(path, team)
         if config["mode"] not in ("assist", "auto"):
             raise ValueError("Context assistance disabled")
         state = read(path / "state.json")
@@ -544,7 +591,7 @@ def poll(folder, session, team, config, inbox=None):
     previous = read(path / "state.json")
     measured = {}
     for key, agent in agents.items():
-        if settings(path) != config:
+        if settings(path, team) != config:
             return
         sample, cursor = (None, None, None), None
         try:
@@ -560,7 +607,7 @@ def poll(folder, session, team, config, inbox=None):
         return
     sends = []
     with locked(path):
-        if settings(path) != config:
+        if settings(path, team) != config:
             return
         state = read(path / "state.json")
         if state.get("team") != team:
@@ -608,7 +655,7 @@ def poll(folder, session, team, config, inbox=None):
     for key, request, recovery in sends:
         dispatched = False
         try:
-            if (session_key(folder, session) != team or settings(path) != config
+            if (session_key(folder, session) != team or settings(path, team) != config
                     or plan_id(folder) != revision or members(session).get(key, {}).get("status") != "active"):
                 raise ValueError("Agent changed before notification")
             dispatched = True
@@ -642,7 +689,7 @@ def monitor(folder, session, team, fd):
     last_config, due = None, 0
     while path.exists() and not path.is_symlink() and os.path.samestat(original, path.stat()):
         try:
-            config = settings(path)
+            config = settings(path, team)
             if config["mode"] == "off" or session_key(folder, session) != team:
                 return
         except ERRORS:

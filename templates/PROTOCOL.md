@@ -1,10 +1,24 @@
 # Feature workflow
 
-**TL;DR** PLAN.md is the specification. The Claude Code lead owns the plan, status and integration. Codex reviews independently. HCOM carries requests and responses.
+**TL;DR** PLAN.md is the specification. The Claude Code lead owns the plan, status and integration. Codex or the configured review panel reviews independently. HCOM carries requests and responses.
 
 Read applicable user and repository instructions, including AGENTS.md and CLAUDE.md where present. Respect the authorized scope and required approvals. Keep project files beside PLAN.md. Use hcom list -v to locate the exact lead and reviewer. If a peer is starting, retry or report the blocker. Never claim review without an actual response.
 
 Wait for the user to assign a task or explicitly resume one. A feature name or saved plan alone authorizes no investigation, messaging, planning or implementation. The reviewer waits for a review request. Permission flags do not replace required user decisions.
+
+## Review panel
+
+**TL;DR** When assigned to a panel, use these steps instead of the single-Codex exchange examples. The chair coordinates existing seats. No reviewer delegates a new review or edits project files. The lead owns integration. One panel assessment counts as one round.
+
+Use `hco demo --panel-action status` after a notice, interruption or compaction. Substitute the actual feature name. Check the revision, round limit, active dependencies and own saved work before continuing. Keep the same approvals, scratch limits, reporting rules and stage checks as for single reviews.
+
+1. **Lead** Send a managed `kind=review` request to `["review"]` with the stage, revision and `base` equal to the full current HEAD commit. Include the authorized scope and evidence. Record your own assessment independently.
+2. **Chair** Claim that inbox item. Pipe `{"request":42}` to `hco demo --panel-action open`, replacing 42 with its HCOM event number. All mutating reviewer actions take one JSON object on standard input with that same integer `request`. HCO notifies each existing seat.
+3. **All reviewers** Inspect independently and use `draft` with `text` covering risks and proposed tests. When all drafts are in, the chair uses `allocate` with `tasks` mapping each exact role from status to a nonempty assignment. Include the chair. Avoid redundant expensive checks and assign witnesses for critical defects. Use `wait` with `owner`, `reason`, `event` and `next` to record a dependency. The owner uses `signal` with the same request and event plus an `evidence` reference to wake the waiting seat. Check the evidence when it arrives.
+4. **All reviewers** Use `result` with `verdict` (APPROVED or CHANGES), `text` (evidence, failures and fixes) and `blockers` (one string, empty if none). Each seat submits once. The chair uses `propose` with four nonempty strings. Write the shared solution, priority and trade-offs in `recommendation`, illustrated issues and evidence in `findings`, success checks in `verify` and differences or limitations in `dissent`. For approval, state why to proceed. Preserve disagreement.
+5. **All reviewers** Verify the proposed report in status. Each seat may `challenge` once with `text`. The chair may `respond` once per challenge with `role` and `text`. Changes reset confirmations. Use `confirm` with the exact `sha256` from status once accurately represented, even if voting CHANGES. Never confirm omitted objections.
+6. **Chair** Use `deliver` with the request number after all confirmations. It sends one linked summary. Verify its event before completing the original inbox request. Never send a second verdict manually. A queued delivery can be retried with the same ID after release.
+7. **Lead** Claim the linked summary, read `CRITIQUE.md` and answer each finding. Submit only `stage`, `revision`, `request`, `reply`, `lead`, `assessment`, `response` and `resolution` to `--record-review`. HCO derives the panel verdict. Complete the inbox item with the evidence path and recheck the stage. Missing evidence or a changed seat needs reconciliation. Never count an incomplete attempt.
 
 ## Managed inbox
 

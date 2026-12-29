@@ -15,6 +15,7 @@ import sqlite3
 import subprocess as sp
 import sys
 import tempfile
+import time
 
 SOURCE = Path(__file__).resolve()
 LAUNCHER = Path(__file__).absolute()
@@ -24,6 +25,8 @@ DEFAULT_WORKERS = 3
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(SOURCE.parent))
 import hco_inbox as inbox
+import hco_context as ctx
+import hco_panel as panel
 
 
 def output(*args):
@@ -248,7 +251,7 @@ def review_limit(local):
         return int(value)
 
 
-def review_counts(folder, plan=None, final=None):
+def review_counts(folder, plan=None, final=None, *, baseline=False, persist=True):
     path = folder / "reviews/required.json"
     if path.parent.is_symlink() or path.is_symlink():
         sys.exit("Refusing linked review settings")
@@ -263,18 +266,45 @@ def review_counts(folder, plan=None, final=None):
                 type(n) is not int or n < 1 for n in saved.values()):
             sys.exit(f"Invalid review settings in {path}")
         counts.update(saved)
+    # Stopped teams still need the requirements used to assess their last run.
+    # Fresh launches and explicit --init writes always start from the baseline.
+    if not baseline and plan is None and final is None:
+        last = ctx.read(folder / "launch.json")
+        if "reviews" in last:
+            previous = last["reviews"]
+            if not isinstance(previous, dict) or previous.keys() != counts.keys() or any(
+                    type(n) is not int or n < 1 for n in previous.values()):
+                sys.exit("Invalid launch review requirements")
+            counts, configured = previous, True
     for stage, value in (("plan", plan), ("final", final)):
         if value is not None:
             counts[stage] = value
+            configured = True
     limit = review_limit(folder.parent)
     if limit and max(counts.values()) > limit:
         sys.exit(f"Review counts exceed the repository limit of {limit} rounds per stage")
-    if plan is not None or final is not None:
+    if persist and (plan is not None or final is not None):
         with tempfile.NamedTemporaryFile(dir=path.parent, mode="w", delete=False) as tmp:
             print(json.dumps(counts), file=tmp)
         os.replace(tmp.name, path)
-        configured = True
     return counts, configured
+
+
+def launch_defaults(folder, config):
+    """Resolve profile-only overrides without invoking persistent setting writers."""
+    if not config["files"]:
+        return {}
+    if folder.is_symlink() or (folder / "context").is_symlink():
+        sys.exit("Unsafe feature or context directory")
+    values = config["options"]
+    counts, configured = review_counts(folder, values.get("plan_reviews"), values.get("final_reviews"),
+                                       baseline=True, persist=False)
+    snapshot = dict(max_workers=values["max_workers"] if "max_workers" in values else worker_limit(folder),
+                    context=ctx.context_values(ctx.settings(folder / "context"), values.get("context"),
+                                               values.get("prepare_threshold"), values.get("context_interval")))
+    if configured:
+        snapshot["reviews"] = counts
+    return snapshot
 
 
 def review_revision(folder, stage):
@@ -322,8 +352,16 @@ def decisions(folder):
         sys.exit(f"Invalid JSON in {path}")
 
 
+def reviewer(row):
+    return "Panel" if "panel" in row else "Codex"
+
+
+def verdict(row):
+    return row["panel_verdict"] if "panel" in row else row["codex"]
+
+
 def approved(rounds, required):
-    return len(rounds) >= required and rounds[-1]["lead"] == rounds[-1]["codex"] == "APPROVED"
+    return len(rounds) >= required and rounds[-1]["lead"] == verdict(rounds[-1]) == "APPROVED"
 
 
 class ReviewState:
@@ -348,10 +386,16 @@ class ReviewState:
             try:
                 stage = row["stage"]
                 request, reply = row["request"], row["reply"]
+                if "panel" in row:
+                    record = row["panel"]
+                    if (panel.verified(record) != verdict(row) or "codex" in row
+                            or any(record[k] != row[k] for k in ("stage", "revision", "request"))
+                            or row["comments"] != record["report"]):
+                        raise ValueError
                 if not (stage in self.rows and type(request) is int and type(reply) is int
                         and previous < request < reply
                         and row["lead"] in ("APPROVED", "CHANGES")
-                        and row["codex"] in ("APPROVED", "CHANGES")
+                        and verdict(row) in ("APPROVED", "CHANGES")
                         and re.fullmatch("(?:[0-9a-f]{40}|[0-9a-f]{64})", row["revision"])):
                     raise ValueError
             except (ValueError, TypeError, KeyError):
@@ -447,33 +491,53 @@ def decide_review(folder, stage, extra):
         if stage == "final" and not extra and rounds[-1]["revision"] != revision:
             sys.exit("The implementation changed since review. Have the current revision reviewed first.")
         base = output("git", "-C", folder.parent.parent, "rev-parse", "--verify", "HEAD^{commit}")
-        return revision, base, history, state.decisions, counts, state.limits[stage]
+        return revision, base, history, state.decisions, counts, state.limits[stage], rounds
 
     with directory_lock(folder):
         initial = snapshot()
-    revision, base, history, records, _, limit = initial
+    revision, base, history, records, _, limit, rounds = initial
     action = "EXTEND" if extra else "USER_ACCEPTED"
-    print(f"{folder.name}  {action}  {stage} {revision}  base {base}")
-    print(f"Review findings: {folder / 'reviews/README.md'}")
+    # A planning decision can follow final reviews. Only cite this stage's evidence.
+    last = rounds[-1]
+    print(f"{folder.name} | {stage} revision {revision[:12]} | base {base[:12]}")
+    source = f"{stage} round {len(rounds)} on {last['revision'][:12]} (reply {last['reply']})"
+    if last["revision"] != revision:
+        print("The revision has changed. These findings refer to the previous version.")
+    fields = ["resolution", "comments"] if "panel" in last else ["resolution"]
+    if any(gap.startswith("Summary") for gap in report_gaps(last)):
+        if last["lead"] == "CHANGES":
+            fields.append("assessment")
+        if verdict(last) == "CHANGES":
+            fields.append("comments")
+    notes = []
+    for field in fields:
+        body = last.get(field)
+        if isinstance(body, str) and body.strip():
+            notes.append("".join(c for c in body if c.isprintable() or c in "\n\t"))
+    details = "\n".join(notes).strip() or "No explanation recorded. Check with the reviewers."
+    findings = f"{source} (Claude {last['lead']}, {reviewer(last)} {verdict(last)}) — " + " ".join(details.split())
+    print(f"Latest {source} | Claude {last['lead']} | {reviewer(last)} {verdict(last)}")
+    preview = 240 if extra else 4000
+    print(details[:preview] + ("…" if len(details) > preview else ""))
+    print(f"Full report: {folder / 'reviews/README.md'}")
     if extra:
-        print(f"Allow {extra} more {stage} round(s) for this feature only. Current ceiling: {limit}.")
+        print(f"Review limit for {folder.name} ({stage}): {limit} → {len(rounds) + extra} rounds.")
     elif stage == "final":
         print("Accept this reviewed implementation with open findings. Failed tests remain failures. "
               "This does not authorize a push or deployment.")
     else:
         print("Allow implementation with outstanding findings. Final reviews and separate approvals still apply.")
     try:
-        note = input(f"Confirm with {revision[:12]} followed by the outstanding findings: ").strip().split(maxsplit=1)
+        if input("Press Enter to confirm or Ctrl+C to cancel: ") != "":
+            sys.exit("Decision cancelled.")
     except (EOFError, KeyboardInterrupt):
         sys.exit("Decision cancelled.")
-    if len(note) != 2 or note[0] != revision[:12]:
-        sys.exit("Decision cancelled. Supply the displayed revision and findings.")
     with directory_lock(folder):
         if snapshot() != initial:
             sys.exit("Revision, base or review state changed. Review the new state first.")
         item = dict(feature=folder.name, stage=stage, action=action, revision=revision, base=base,
                     after=len(history), reply=history[-1]["reply"], extra=extra,
-                    time=datetime.now().astimezone().isoformat(), findings=note[1])
+                    time=datetime.now().astimezone().isoformat(), findings=findings)
         records.append(item)
         replace_private(folder / "reviews/decisions.jsonl", "".join(json.dumps(r) + "\n" for r in records))
     print(f"Recorded {action}. Have the lead and reviewer rerun --check-reviews {stage}. "
@@ -505,7 +569,7 @@ REPORT_RULES = (
 
 def report_gaps(row):
     reported = set()
-    for key, role, changed in (("comments", "Codex", row["codex"] == "CHANGES"),
+    for key, role, changed in (("comments", reviewer(row), verdict(row) == "CHANGES"),
                                ("assessment", "Lead", row["lead"] == "CHANGES"),
                                ("resolution", "Summary", not approved([row], 1))):
         body = row.get(key)
@@ -559,11 +623,11 @@ def show_review(folder, state, stage, revision, status):
     elif approved(rounds, 1):
         reason = "Both approved this version, but more required rounds remain."
     else:
-        who = " and ".join(name for name, key in (("Claude", "lead"), ("Codex", "codex"))
-                           if last[key] == "CHANGES")
+        who = " and ".join(name for name, key in (("Claude", "lead"), (reviewer(last), "codex"))
+                           if (verdict(last) if key == "codex" else last[key]) == "CHANGES")
         reason = f"{who} requested changes."
     print(f"TL;DR  {reason}")
-    print(f"{label} {last['revision'][:12]}  ->  Claude {last['lead']} / Codex {last['codex']}"
+    print(f"{label} {last['revision'][:12]}  ->  Claude {last['lead']} / {reviewer(last)} {verdict(last)}"
           f"  ->  {status} for {revision[:12]}")
     gaps = list(report_gaps(last))
     if gaps:
@@ -580,8 +644,8 @@ def show_review(folder, state, stage, revision, status):
         if any(gap.startswith("Summary") for gap in gaps):
             if last["lead"] == "CHANGES":
                 fields.append(("Claude", "assessment"))
-            if last["codex"] == "CHANGES":
-                fields.append(("Codex", "comments"))
+            if verdict(last) == "CHANGES":
+                fields.append((reviewer(last), "comments"))
         shown = False
         for name, key in fields:
             body = last.get(key)
@@ -664,14 +728,16 @@ def exchange(folder, row):
 
 def round_page(row, label, number):
     page = [f"# {label} review · Round {number:02d}",
-            f"**TL;DR** Claude lead **{row['lead']}** · Codex **{row['codex']}**",
+            f"**TL;DR** Claude lead **{row['lead']}** · {reviewer(row)} **{verdict(row)}**",
             "[All reviews](../README.md) · [Plan](../../PLAN.md) · [Status](../../STATUS.md)",
             f"Reviewed revision `{row['revision']}` · HCOM #{row['request']} → #{row['reply']}"]
     outcome = "Changes requested" if not approved([row], 1) else "Both approved this round"
     page.append(f"```text\n{label} {row['revision'][:12]}\n"
-                f"  +-- Claude lead  {row['lead']}\n  +-- Codex        {row['codex']}\n"
+                f"  +-- Claude lead  {row['lead']}\n  +-- {reviewer(row)}        {verdict(row)}\n"
                 f"  `-> {outcome}\n```")
-    for title, key in (("Resolution and open issues", "resolution"), ("Codex comments", "comments"),
+    if "panel" in row:
+        page.append(f"[Consolidated critique](../../{panel.report_path(row['panel'])})")
+    for title, key in (("Resolution and open issues", "resolution"), (reviewer(row) + " comments", "comments"),
                        ("Claude lead assessment", "assessment"), ("Response", "response"),
                        ("Original review request", "request_text")):
         body = row.get(key)
@@ -694,17 +760,31 @@ def archive_reviews(folder, counts, new=None, *, quiet=False):
     if new is not None:
         fields = {"stage", "revision", "request", "reply", "lead", "codex",
                   "assessment", "response", "resolution"}
+        is_panel = panel.enabled(folder)
+        if is_panel:
+            fields.remove("codex")
         if not isinstance(new, dict) or new.keys() != fields or any(
                 not isinstance(new[k], str) or not new[k].strip()
                 for k in ("assessment", "response", "resolution")):
             sys.exit("Supply one review object containing " + ", ".join(sorted(fields)))
+        if is_panel:
+            session = session_name(folder.parent.parent, folder.name)
+            record = panel.for_archive(folder, session, new, lambda stage: review_revision(folder, stage))
+            new.update(panel=record, panel_verdict=panel.verified(record), comments=record["report"])
         history.append(new)
     state = ReviewState(folder, counts, history, recording=new is not None)
     current = state.rows
     if new is not None:
         if new["stage"] == "final":
             check_reviews(folder, counts, "plan")
-        new.update(exchange(folder, new))
+        evidence = exchange(folder, new)
+        if is_panel:
+            if (evidence["comments"] != panel.envelope(record)["text"]
+                    or evidence["request_text"] != record["request_text"]):
+                sys.exit("Panel exchange changed. Check the original events.")
+            new.update(request_text=evidence["request_text"], receipt=evidence["comments"])
+        else:
+            new.update(evidence)
 
     index = reviews / "README.md"
     marker = "<!-- Generated by HCO from rounds.jsonl -->"
@@ -732,12 +812,15 @@ def archive_reviews(folder, counts, new=None, *, quiet=False):
         if not rows:
             lines.append("No rounds recorded yet.")
             continue
-        lines.extend(["| Round | Revision | Claude lead | Codex |", "| --- | --- | --- | --- |"])
+        heading = "Reviewer" if any("panel" in r for r in rows) else "Codex"
+        lines.extend([f"| Round | Revision | Claude lead | {heading} |", "| --- | --- | --- | --- |"])
         for number, row in enumerate(rows, 1):
+            if "panel" in row:
+                panel.publish(folder, row["panel"])
             path = dest / f"round-{number:02d}.md"
             old = " (superseded)" if number <= len(rows) - len(current[stage]) else ""
             lines.append(f"| [{number:02d}]({directory}/{path.name}){old} | `{row['revision'][:12]}` "
-                         f"| {row['lead']} | {row['codex']} |")
+                         f"| {row['lead']} | {verdict(row)} |")
             if path.is_symlink() or (path.exists() and (not path.is_file() or row is new)):
                 sys.exit(f"Refusing to overwrite {path}")
             if not path.exists():
@@ -746,6 +829,10 @@ def archive_reviews(folder, counts, new=None, *, quiet=False):
         log = reviews / "rounds.jsonl"
         old = log.read_text(encoding="utf-8") if log.exists() else ""
         replace_private(log, old + ("\n" if old and not old.endswith("\n") else "") + json.dumps(new) + "\n")
+        if is_panel:
+            with inbox.database(folder) as db:
+                if panel.current(db) == record:
+                    inbox.put(db, panel.ACTIVE, "null")
     for path, content in pages.items():
         replace_private(path, content)
     replace_private(index, "\n".join(lines) + "\n")
@@ -753,13 +840,13 @@ def archive_reviews(folder, counts, new=None, *, quiet=False):
         print(index)
 
 
-def review_prompt(command, counts):
+def review_prompt(command, counts, is_panel=False):
     text = (f"Required review rounds: planning {counts['plan']}, final {counts['final']}. "
             "A round is one distinct lead request and linked Codex verdict, with the lead's own assessment. "
             "Run every required round even after early approval. Use a fresh focus each time. "
             "Only the user can accept a blocked plan or implementation or extend either stage. Never issue a decision yourself. "
             "Respect separate repository and core-change approvals. ")
-    return text + REPORT_RULES + (
+    rules = text + REPORT_RULES + (
         f"Both roles: after assignment, before each review and after a user decision, run {command} "
         "--check-reviews plan for the live planning ceiling, revision and status. Use the live ceiling "
         "including explicit feature extensions. BLOCKED is expected while reviewing. At the ceiling, "
@@ -775,7 +862,14 @@ def review_prompt(command, counts):
         "An extension permits more rounds. Finish only with final APPROVED or final USER_ACCEPTED. "
         "Report user acceptance separately from reviewer approval, retain failed tests and open findings, "
         "and never infer authorization to publish or deploy. "
-        "Include that revision in the request. Codex must put all comments and its verdict in one reply. "
+        "Include that revision in the request. ")
+    if is_panel:
+        return rules.replace("Codex", "panel") + (
+            "Use --panel-action for internal panel traffic and the verdict. The lead checks planning "
+            "before dispatch and final before completion. Check both after each decision. "
+            "Private panel instructions supersede single-review examples for panel teams. ")
+    return rules + (
+        "Codex must put all comments and its verdict in one reply. "
         f"Lead: after EACH exchange pipe one JSON object via stdin to {command} --record-review. "
         "Use exactly these keys: stage (plan or final), revision (reviewed hash), request and reply "
         "(actual integer HCOM message event IDs in chronological order), lead and codex (each APPROVED "
@@ -835,7 +929,11 @@ def live_workers(session):
 
 def worker_usage(folder, session):
     tasks, total = live_workers(session)
-    limit, slots = worker_limit(folder), cpu_slots()
+    snapshot = ctx.launch(folder, ctx.session_key(folder, session)) if (folder / "launch.json").exists() else {}
+    limit = snapshot["max_workers"] if snapshot else worker_limit(folder)
+    slots = cpu_slots()
+    if type(limit) is not int or limit < 0:
+        sys.exit("Invalid launch worker cap")
     available = max(0, min(limit - len(tasks), slots - total))
     summary = (f"Workers: {len(tasks)}/{limit} in this feature, "
                f"{total}/{slots} CPU slots across this tmux server, {available} available")
@@ -877,29 +975,185 @@ def team_mode(target, bus):
     return result.stdout.strip() == "HCO_PERMISSION_MODE=yolo"
 
 
-def view_project(target, role):
+def view_project(target, role, roles):
     # Match whole names before passing a tmux-generated ID to the client.
     rows = output("tmux", "list-windows", "-t", target, "-F",
                   "#{window_id} #{window_index} #{window_active} #{window_name}").splitlines()
     windows = [row.split(" ", 3) for row in rows]
     if role:
-        name = {"claude": "lead", "codex": "review"}.get(role, role)
+        name = {**{client: r for r, client in roles.items()}, "claude": "lead"}.get(role, role)
         matches = [wid for wid, _, _, title in windows if title == name]
         if len(matches) == 1:
             connect(f"{target}:{matches[0]}")
         print(f"No unique window for {role!r}. Available windows:", file=sys.stderr)
     for _, index, active, title in windows:
-        label = {"lead": "Claude Code", "review": "Codex", "dashboard": "HCOM"}.get(title, "")
+        label = {"lead": "Claude Code", "dashboard": "HCOM", **roles}.get(title, "")
         marker = "*" if active == "1" else " "
         print(f"{marker} {index}  {title:<16} {label}".rstrip())
     if role:
         sys.exit(1)
 
 
+def stop_panes(session):
+    """Only operate on the standard, unshared panes of this exact feature."""
+    fmt = ("#{pane_id}|#{pane_pid}|#{window_name}|#{@hco_task}|#{pane_dead}|"
+           "#{window_linked}|#{synchronize-panes}|#{pane_in_mode}|#{pane_start_command}")
+    roles = panel.seats(panel.live(session)["names"])
+    panes = {}
+    for line in ctx.run("tmux", "list-panes", "-s", "-t", "=" + session, "-F", fmt).splitlines():
+        pane, pid, role, task, dead, linked, sync, mode, command = line.split("|", 8)
+        if task or role.startswith("work-"):
+            sys.exit(f"Refusing shutdown: worker {task or role} present. Zero workers required.")
+        if role not in (*roles, "lead", "dashboard") or role in panes:
+            sys.exit(f"Refusing shutdown: unexpected or duplicate pane {pane}. Inspect tmux.")
+        if (dead, linked, sync, mode) != ("0", "0", "0", "0"):
+            sys.exit(f"Refusing shutdown: {role} pane is dead, shared, synchronized or in copy mode.")
+        args = shlex.split(command)
+        tool = roles.get(role, "claude")
+        expected = [] if role == "dashboard" else [tool, "--run-here", "--tag", panel.tag(role)]
+        if not args or Path(args[0]).name != "hcom" or args[1:5] != expected:
+            sys.exit(f"Cannot verify {role} pane {pane}. Inspect tmux before stopping.")
+        panes[role] = (pane, pid)
+    if not panes:
+        sys.exit("Cannot verify team panes.")
+    return panes
+
+
+def stop_snapshot(folder, session):
+    team = ctx.session_key(folder, session)
+    panes = stop_panes(session)
+    # Include workers outside the recognized tmux roster, even when idle or starting.
+    roster = json.loads(ctx.run("hcom", "list", "--json"))
+    if not isinstance(roster, list):
+        sys.exit("Cannot verify zero workers.")
+    if any(a.get("tag") == "work" or a.get("name", "").startswith("work-") for a in roster):
+        sys.exit("Refusing shutdown: worker registered on this feature bus. Zero workers required.")
+
+    # Codex can be listening before its first turn assigns a conversation ID.
+    members = ctx.members(session, starting=True)
+    agents = {a["role"]: (key, a) for key, a in members.items()}
+    if len(agents) != len(members) or set(agents) != set(panes) - {"dashboard"}:
+        sys.exit("Cannot match every agent to its own HCO pane. Check for starting or renamed agents.")
+    issues = {}
+    identities = {}
+    path = ctx.private_dir(folder)
+    state = ctx.read(path / "state.json")
+    if state.get("team") != team:
+        state = {}
+    for role, (key, agent) in agents.items():
+        if agent["launch_context"]["pane_id"] != panes[role][0]:
+            sys.exit("Agent pane changed. Run --stop again.")
+        identities[role] = key
+        warnings = []
+        if agent.get("status") != "listening":
+            warnings.append("status " + str(agent.get("status", "unknown")))
+        for field in ("unread_count", "held_count"):
+            if agent.get(field) != 0:
+                warnings.append(f"{field}={agent.get(field, 'unknown')}")
+        try:
+            screen = json.loads(ctx.run("hcom", "term", agent["name"], "--json"))
+        except ctx.ERRORS:
+            screen = {}
+        if not isinstance(screen, dict):
+            screen = {}
+        if screen.get("prompt_empty") is False or screen.get("input_text"):
+            sys.exit(f"Refusing shutdown: {role} has unsent input. Save or clear it first.")
+        if (screen.get("ready") is not True or screen.get("prompt_empty") is not True
+                or screen.get("input_text") != ""):
+            warnings.append("prompt busy or unknown")
+        phase = state.get("agents", {}).get(key, {}).get("phase")
+        if phase and phase not in ("ready", "idle"):
+            warnings.append(f"context {phase}")
+        for job, status in ctx.read(path / (key + ".json")).get("jobs", {}).items():
+            if status != "recorded":
+                warnings.append(f"job {job!r} {status}")
+        issues[role] = warnings
+
+    if inbox.live("=" + session):
+        with inbox.database(folder, readonly=True) as db:
+            attempt = panel.current(db)
+            if attempt:
+                issues["panel"] = [panel.summary(attempt)]
+            pending = inbox.pending(db)
+            if pending:
+                issues["inbox"] = [f"{len(pending)} unfinished deliveries"]
+            if inbox.get(db, "gap"):
+                issues["history"] = ["unresolved message history gap"]
+    return team, panes, identities, issues
+
+
+def stop_feature(folder, session, dry_run):
+    """Stop the clients using their own quit shortcuts, retaining the feature."""
+    if folder.parent.is_symlink() or not saved_feature(folder):
+        sys.exit(f"No complete HCO feature found at {folder}")
+    status = feature_state(folder, team_snapshot())
+    if status == "stopped":
+        print(f"{folder.name}: already stopped.")
+        return
+    if status != "running":
+        sys.exit("Cannot verify tmux sessions. No shutdown attempted.")
+    os.environ["HCOM_DIR"] = str(folder / "bus")
+    original = folder.stat()
+    team, panes, agents, issues = stop_snapshot(folder, session)
+    print(f"{folder.name}: 0 workers. Saved plans, reviews and reports will be kept.")
+    roles = panel.seats(panel.live(session)["names"])
+    order = (*reversed(roles), "lead", "dashboard")
+    for role in (*order, "inbox", "history", "panel"):
+        if role in issues:
+            print(f"  {role}: {', '.join(issues[role]) if issues[role] else 'idle'}")
+        elif role in panes:
+            print(f"  {role}: open")
+    if any(issues.values()):
+        print("WARNING: stopping may interrupt work. One confirmation required.", flush=True)
+    if dry_run:
+        print("Dry run only. No shutdown requested.")
+        return
+    if any(issues.values()):
+        try:
+            if input(f"Press Enter to stop {folder.name} or Ctrl+C to cancel: ") != "":
+                sys.exit("Cancelled. No shutdown requested.")
+        except (EOFError, KeyboardInterrupt):
+            sys.exit("Cancelled. No shutdown requested.")
+
+    # Worker launch uses this same lock. Never hold it across human input.
+    with directory_lock(folder):
+        for role in order:
+            if role not in panes:
+                continue
+            if not os.path.samestat(original, folder.stat()) or not saved_feature(folder):
+                sys.exit("Feature changed. Shutdown halted.")
+            now, current, roster, warnings = stop_snapshot(folder, session)
+            if (now != team or current != panes or roster != agents or warnings != issues
+                    or stop_panes(session) != panes):
+                sys.exit("Team or activity changed. Shutdown halted. Check --stop --dry-run.")
+            pane, _ = panes.pop(role)
+            agents.pop(role, None)
+            issues.pop(role, None)
+            # Never submit terminal text or force-kill a client that refuses to exit.
+            keys = ["C-d"] if role == "dashboard" or roles.get(role) == "agy" else ["C-d", "C-d"]
+            print(f"Requesting exit of {role}...", flush=True)
+            ctx.run("tmux", "send-keys", "-t", pane, *keys)
+            deadline = time.monotonic() + 15
+            while True:
+                status = feature_state(folder, team_snapshot())
+                if status == "stopped" and not panes:
+                    print(f"Stopped {folder.name}.")
+                    return
+                if status != "running":
+                    sys.exit("Lost track of team during shutdown. Inspect tmux.")
+                if panes and role not in stop_panes(session):
+                    break
+                if time.monotonic() >= deadline:
+                    sys.exit(f"{role} did not exit. Inspect the remaining windows and exit manually.")
+                time.sleep(.1)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("project", type=identifier, nargs="?")
     parser.add_argument("goal", nargs="?", help="quoted feature request for a new project")
+    parser.add_argument("--config", action="append", metavar="FILE",
+                        help="fresh launch with one .toml file in .hcom-local instead of automatic team files")
     parser.add_argument("-j", "--max-workers", type=int, metavar="N",
                         help="save this feature's worker cap (default 3, zero pauses new workers)")
     parser.add_argument("-p", "--plan-reviews", type=int, metavar="N",
@@ -914,7 +1168,13 @@ def main():
                         help="seconds between samples, 1 to 3600 (default 30)")
     parser.add_argument("--coordination", choices=("managed", "legacy"),
                         help="choose coordination on fresh launch only (new features default to managed)")
+    selection = parser.add_mutually_exclusive_group()
+    selection.add_argument("--panel", action="store_true", help="Neon chair with Codex and independent Claude")
+    selection.add_argument("--reviewers", help="comma-separated reviewers (agy,codex,claude), chair first")
+    parser.add_argument("--agy-model", help="direct Gemini model ID from agy models")
     mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--panel-action", choices=panel.ACTIONS, help="review panel workflow (JSON stdin)")
+    mode.add_argument("--no-yolo", action="store_true", help="ignore saved YOLO for this launch")
     mode.add_argument("--inbox", nargs="+", metavar="ACTION",
                       help="list, show ID, send, retry ID, ack ID, claim ID, complete ID or resolve ID")
     mode.add_argument("--context-agent", choices=("show", "checkpoint", "defer", "ready", "recovered"),
@@ -926,11 +1186,13 @@ def main():
     mode.add_argument("--reviews", action="store_true", help="refresh the Markdown review index and show its path")
     mode.add_argument("--check-reviews", choices=["plan", "final"], help="check recorded reviews and revision")
     mode.add_argument("--yolo", action="store_true",
-                      help="DANGER: skip Claude permission checks and bypass Codex approvals and sandbox for this team")
+                      help="DANGER: skip Claude and Antigravity permission checks and bypass Codex approvals and sandbox for this team")
     mode.add_argument("--install", metavar="REPO", type=Path, help="install in a Git checkout, preserving local templates")
     mode.add_argument("--init", action="store_true", help="create files only")
     mode.add_argument("-l", "--list", action="store_true", help="list saved features, or open windows for a named feature")
     mode.add_argument("--projects", action="store_true", help="list saved features in this checkout")
+    mode.add_argument("--stop", action="store_true", help="exit a named team with zero workers, keeping saved history")
+    parser.add_argument("--dry-run", action="store_true", help="inspect shutdown readiness with --stop, without exiting")
     mode.add_argument("-r", "--remove", action="store_true", help="pick or name a stopped feature, then press Enter twice to delete")
     mode.add_argument("-v", "--view", metavar="ROLE", help="jump to claude, codex, dashboard or an exact window name such as work-A")
     for role in ("claude", "codex", "dashboard"):
@@ -939,6 +1201,10 @@ def main():
     mode.add_argument("--worker", nargs=2, metavar=("TASK", "WORKTREE"), help="launch one fresh Claude worker for an authorized task")
     args = parser.parse_intermixed_args()
     os.umask(0o077)
+    if args.config is not None:
+        if len(args.config) != 1 or not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*[.]toml", args.config[0]):
+            parser.error("use --config once with a plain .toml filename in .hcom-local")
+        args.config = args.config[0]
     stage = "final" if args.accept_final else "plan"
     extra = 0
     if args.extend_review:
@@ -950,6 +1216,19 @@ def main():
     review_command = decision or args.record_review or args.reviews or args.check_reviews
     setting_reviews = args.plan_reviews is not None or args.final_reviews is not None
     setting_context = any(v is not None for v in (args.context, args.prepare_threshold, args.context_interval))
+    select_panel = args.panel or args.reviewers is not None or args.agy_model is not None
+    if (args.config or select_panel or args.no_yolo) and (args.init or args.list or args.view or args.inbox or review_command
+            or args.worker or args.context_agent or args.remove or args.projects or args.install or args.stop
+            or args.panel_action):
+        parser.error("Profiles, reviewers and permission choices apply only to launch")
+    if args.panel_action and (setting_context or setting_reviews or args.coordination or args.max_workers is not None
+                              or args.goal is not None):
+        parser.error("Use --panel-action alone")
+    if args.dry_run and not args.stop:
+        parser.error("--dry-run requires --stop")
+    if args.stop and (not args.project or args.goal is not None or setting_context or setting_reviews
+                      or args.max_workers is not None or args.coordination):
+        parser.error("use NAME --stop [--dry-run] without other settings")
     if args.prepare_threshold is not None and not 1 <= args.prepare_threshold <= 100:
         parser.error("--prepare-threshold must be an integer from 1 to 100")
     if args.coordination and (args.inbox or review_command or args.install or args.list or args.init
@@ -997,7 +1276,7 @@ def main():
     parent = LAUNCHER.parent.resolve()
     linked = LAUNCHER.is_symlink() and (parent / ".git").exists()
     root = repository(parent if linked else Path.cwd())
-    if args.context_agent or (args.inbox and os.environ.get("HCOM_PROCESS_ID")):
+    if args.context_agent or ((args.inbox or args.panel_action) and os.environ.get("HCOM_PROCESS_ID")):
         # Workers are in separate worktrees. The bus identifies the original checkout.
         channel = Path(os.environ.get("HCOM_DIR", ""))
         if not channel.is_absolute() or channel.parts[-3:] != (".hcom-local", args.project, "bus"):
@@ -1012,6 +1291,26 @@ def main():
     session = session_name(root, args.project)
     target = "=" + session
     bus = folder / "bus"
+    if args.stop:
+        try:
+            return stop_feature(folder, session, args.dry_run)
+        except ctx.ERRORS as error:
+            sys.exit(f"Could not safely complete the stop check for {args.project}: {error}")
+    if args.panel_action:
+        if not saved_feature(folder):
+            parser.error("Panel actions require an existing feature")
+        if args.panel_action == "open":
+            counts, _ = review_counts(folder)
+            state = ReviewState(folder, counts)
+            def can_open(stage):
+                if len(state.rows[stage]) >= state.limits[stage]:
+                    sys.exit("Review ceiling reached. Ask the user to extend or pause.")
+                if stage == "final":
+                    check_reviews(folder, counts, "plan")
+        else:
+            can_open = None
+        return panel.command(folder, session, args.panel_action, lambda stage: review_revision(folder, stage),
+                             review_history(folder), can_open)
     if args.inbox:
         return inbox.command(folder, session, args.inbox, lambda stage: review_revision(folder, stage))
     viewing = args.list or args.view is not None
@@ -1049,8 +1348,10 @@ def main():
         parser.error("use a project name and view option without a goal")
     if args.worker and (args.goal is not None or not (folder / "PLAN.md").is_file()):
         parser.error("--worker requires an existing project and no new goal")
-    active = (not args.init or ((setting_reviews or setting_context) and shutil.which("tmux"))) and sp.run(
+    active = (not args.init or ((setting_reviews or setting_context or args.max_workers is not None) and shutil.which("tmux"))) and sp.run(
         ["tmux", "has-session", "-t", target], stderr=sp.DEVNULL).returncode == 0
+    if active and args.config:
+        parser.error("--config needs a fresh team. Reattach without --config or stop the team first.")
     if args.coordination and (active or feature_state(folder, team_snapshot()) != "stopped"):
         parser.error("Exit the existing team before selecting coordination")
     if args.coordination and not sys.stdin.isatty():
@@ -1061,15 +1362,37 @@ def main():
         if (not configured or args.plan_reviews not in (None, current["plan"])
                 or args.final_reviews not in (None, current["final"])):
             parser.error("review settings are fixed while a team is running. Exit the team before changing them")
-    yolo = team_mode(target, bus) if active else args.yolo
-    if args.yolo and not yolo:
+    fresh = not active and opening
+    snapshot = {}
+    team = ctx.session_key(folder, session) if active and (folder / "launch.json").exists() else None
+    if fresh:
+        if not sys.stdin.isatty():
+            parser.error("Start from an interactive terminal or use --init")
+        bootstrap(root)
+        with directory_lock(local):
+            config = panel.config(folder, args)
+            snapshot = launch_defaults(folder, config)
+            ctx.check_file(folder / "launch.json")
+        if config["names"] != ["codex"] and config["options"].get("coordination") == "legacy":
+            parser.error("Review panels require managed coordination")
+        yolo = panel.permissions(config, args)
+        agy_check = panel.preflight(config, yolo)
+    else:
+        config = panel.live(session) if active else dict(names=["codex"], model=None, sources={})
+        yolo = team_mode(target, bus) if active else False
+    roles = panel.seats(config["names"])
+    is_panel = config["names"] != ["codex"]
+    if active and (select_panel or (args.no_yolo and yolo)):
+        parser.error("Cannot change roster or permissions on a running team. Start a fresh team.")
+    if active and args.yolo and not yolo:
         parser.error("cannot change permissions on a running team. Exit that team before starting with --yolo")
     if yolo:
-        print("WARNING: YOLO team. Claude skips permission checks. Codex bypasses approvals and its sandbox. "
+        print("WARNING: YOLO team. Claude and Antigravity skip permission checks. Codex bypasses approvals and its sandbox. "
               "Use only in an externally isolated environment.", file=sys.stderr, flush=True)
     if active and setting_context and not setting_reviews and args.max_workers is None and args.goal is None:
         # A live adjustment doesn't need to regenerate any project or review files.
-        context.configure(folder, args.context, args.prepare_threshold, args.context_interval)
+        with directory_lock(folder):
+            context.configure(folder, args.context, args.prepare_threshold, args.context_interval, team)
         context.start(folder, session)
         return
     if setting_reviews:
@@ -1077,33 +1400,60 @@ def main():
         if limit and max(args.plan_reviews or 1, args.final_reviews or 1) > limit:
             parser.error(f"review counts exceed the repository limit of {limit} rounds per stage")
     if not viewing:
-        bootstrap(root)
+        if not fresh:
+            bootstrap(root)
         if not ignored(root, folder / "PLAN.md"):
             sys.exit("Refusing to create an unignored plan")
         with directory_lock(local):
-            new = not folder.exists()
+            new = not folder.exists() or (folder.is_dir() and not folder.is_symlink()
+                                           and {p.name for p in folder.iterdir()} == {"team.toml"})
+            if fresh and (panel.config(folder, args) != config or launch_defaults(folder, config) != snapshot):
+                parser.error("Team settings changed during launch. Retry.")
             initialize(local, folder, args.goal)
             if not active and (new or opening):
                 with directory_lock(folder):
-                    if args.coordination and feature_state(folder, team_snapshot()) != "stopped":
+                    if (args.coordination or snapshot) and feature_state(folder, team_snapshot()) != "stopped":
                         parser.error("Team changed while selecting coordination")
-                    managed = inbox.configure(folder, args.coordination, new)
+                    requested = args.coordination
+                    if snapshot and not requested and "coordination" in config["options"]:
+                        desired = config["options"]["coordination"]
+                        if new:
+                            requested = desired
+                        elif inbox.configure(folder, None) != (desired == "managed"):
+                            parser.error(f"Profile conflicts with saved coordination. Choose --coordination {desired} "
+                                         "explicitly to migrate, or override with the saved mode.")
+                    managed = inbox.configure(folder, requested, new)
         with directory_lock(folder):
-            counts, configured = review_counts(folder, args.plan_reviews, args.final_reviews)
+            if snapshot:
+                counts = snapshot.get("reviews", {"plan": 1, "final": 1})
+                configured = "reviews" in snapshot
+                context.private_dir(folder).mkdir(mode=0o700, exist_ok=True)
+                print(context.description(snapshot["context"]), flush=True)
+            else:
+                if active and setting_reviews:
+                    counts, configured = review_counts(folder)
+                else:
+                    counts, configured = review_counts(folder, args.plan_reviews, args.final_reviews,
+                                                       baseline=fresh)
+                if args.init and setting_reviews and not active and (folder / "launch.json").exists():
+                    ctx.write(folder / "launch.json", {})
+                if args.max_workers is not None:
+                    worker_limit(folder, args.max_workers)
+                    if team:
+                        live = ctx.launch(folder, team)
+                        if live:
+                            live["max_workers"] = args.max_workers
+                            ctx.write(folder / "launch.json", live)
+                if setting_context or (opening and not team and not (folder / "context/settings.json").exists()):
+                    context.configure(folder, args.context, args.prepare_threshold, args.context_interval, team)
             if not args.worker and not (folder / "reviews/README.md").exists():
                 archive_reviews(folder, counts, quiet=True)
-            if args.max_workers is not None:
-                worker_limit(folder, args.max_workers)
-        # Opening a new or pre-monitor feature adopts the default. Never turn a
-        # plain reattach into a settings-only command or overwrite a saved mode.
-        if setting_context or (opening and not (folder / "context/settings.json").exists()):
-            context.configure(folder, args.context, args.prepare_threshold, args.context_interval)
         print(folder, flush=True)
         if active and context:
             context.start(folder, session)
         if args.init or (active and setting_context):
             return
-    required = ("tmux",) if viewing else ("tmux", "hcom", "claude", "codex")
+    required = ("tmux",) if viewing else ("tmux", "hcom", "claude", *config["names"])
     for cmd in required:
         if not shutil.which(cmd):
             sys.exit(f"Missing command: {cmd}")
@@ -1113,6 +1463,20 @@ def main():
         if args.list:
             print("Team permissions:", "YOLO" if yolo else "default")
             print(worker_usage(folder, session)[2])
+            if config.get("files"):
+                print("Launch profile:", " + ".join(config["files"]))
+            if is_panel or config["sources"]:
+                print("Reviewers (chair first):", ", ".join(config["names"]), config["model"] or "")
+                overrides = [key for key, source in config["sources"].items() if source == "command"]
+                if overrides:
+                    print("Launch overrides:", ", ".join(overrides))
+            if is_panel:
+                os.environ["HCOM_DIR"] = str(bus)
+                roster = {a["role"]: a for a in ctx.members(session, starting=True).values()}
+                for role, client in roles.items():
+                    print(f"  {role} ({client}): {roster.get(role, {}).get('status', 'missing or starting')}")
+                with inbox.database(folder, readonly=True) as db:
+                    print(panel.summary(panel.current(db)))
             if managed:
                 inbox.status(folder, session)
             else:
@@ -1120,7 +1484,7 @@ def main():
             if context:
                 context.display(folder, session)
             counts, configured = review_counts(folder)
-            if configured or (folder / "reviews/rounds.jsonl").exists() or decisions(folder):
+            if is_panel or configured or (folder / "reviews/rounds.jsonl").exists() or decisions(folder):
                 state = ReviewState(folder, counts)
                 progress = state.rows
                 plan = state.status(folder, "plan", review_revision(folder, "plan"))
@@ -1133,12 +1497,15 @@ def main():
                     f"{s} {len(progress[s])}/{counts[s]}" for s in counts))
             else:
                 print("Review rounds required: plan 1, final 1 (agent instructions)")
-        return view_project(target, args.view)
+        return view_project(target, args.view, roles)
     command = f"{shlex.quote(str(LAUNCHER))} {args.project}"
     common = (f"Project {args.project}. Once assigned, read {local}/PROTOCOL.md before acting. "
               f"Use {folder}/PLAN.md as the single source of truth and {folder}/STATUS.md for progress. "
               "Permission settings do not expand task scope or grant required user approvals. ")
-    if context and context.settings(context.private_dir(folder))["mode"] in ("assist", "auto"):
+    context_config = snapshot.get("context")
+    if context and not context_config:
+        context_config = context.settings(context.private_dir(folder), team)
+    if context_config and context_config["mode"] in ("assist", "auto"):
         common += context.guidance(command)
     if managed:
         common += inbox.guidance(command)
@@ -1150,8 +1517,10 @@ def main():
     if yolo:
         codex_args.append("--dangerously-bypass-approvals-and-sandbox")
 
-    def window(name, cwd, *argv):
-        return output("tmux", "new-window", "-d", "-P", "-F", "#{pane_id}",
+    def window(name, cwd, *argv, notes=None):
+        # HCOM 0.7.32 feeds Antigravity's SessionStart hook via HCOM_NOTES.
+        extra = ["-e", "HCOM_NOTES=" + notes] if notes else []
+        return output("tmux", "new-window", "-d", "-P", "-F", "#{pane_id}", *extra,
                       "-t", session + ":", "-n", name, "-c", cwd, hcom, *argv)
 
     if args.worker:
@@ -1178,7 +1547,7 @@ def main():
         lock = Path.home() / ".local/state/hcom-conductor"
         lock.mkdir(mode=0o700, parents=True, exist_ok=True)
         with directory_lock(lock), directory_lock(folder):
-            if configured or (folder / "reviews/rounds.jsonl").exists() or decisions(folder):
+            if is_panel or configured or (folder / "reviews/rounds.jsonl").exists() or decisions(folder):
                 status = check_reviews(folder, counts, "plan", tree)
                 prompt += (f" Plan status {status}. Recheck {command} --check-reviews plan from "
                            f"{root} before work and delivery. Address assigned findings. "
@@ -1208,7 +1577,8 @@ def main():
             sys.exit("Start from an interactive terminal or use --init")
         # Role context must not submit a user turn. Even a request to wait
         # would otherwise wake an agent and let it infer a task from the repo.
-        common += review_prompt(command, counts)
+        common += review_prompt(command, counts, is_panel)
+        initial_limit = snapshot["max_workers"] if snapshot else worker_limit(folder)
         reviewer = common + ("You are the independent Codex reviewer. Stay idle until a user request or "
                              "a review request from the lead. Never initiate work from a project name or an old plan. "
                              "Independently critique the plan and later the integrated result, reply via HCOM, "
@@ -1219,7 +1589,7 @@ def main():
                          "Once assigned, record the user's scope, draft the plan, request independent Codex review "
                          "and resolve findings within the review limit. After APPROVED or USER_ACCEPTED and any required user "
                          "approvals, carry out authorized work without routine check-ins. "
-                         f"Check {command} --list for available slots. The initial feature limit is {worker_limit(folder)}. "
+                         f"Check {command} --list for available slots. The initial feature limit is {initial_limit}. "
                          f"Launch approved workers only with {command} --worker TASK WORKTREE. "
                          "Never change or bypass the user's limit. Record pending tasks in STATUS.md when full. "
                          "Idle workers still count. After a worker exits, recheck slots and dispatch ready tasks. "
@@ -1228,6 +1598,9 @@ def main():
                          "Record both verdicts, test results and unresolved issues in STATUS.md. "
                          "Report completion or blockers and give the user a concrete check to run. "
                          "Stop work and wait for the user. Do not start a follow-up task on your own.")
+        if is_panel:
+            lead = lead.replace("review-tagged Codex", "review-tagged chair").replace("Codex", "panel")
+            lead += panel.instructions(command, roles, "lead")
         initial = ["--hcom-prompt", f"User task for this feature:\n{args.goal}"] if args.goal else []
         # Serialize session creation with the last active-team check during removal.
         with directory_lock(folder):
@@ -1235,16 +1608,40 @@ def main():
                 sys.exit("Feature removed during launch.")
             if managed != inbox.configure(folder, None):
                 sys.exit("Coordination changed during startup. Retry.")
+            if config != panel.config(folder, args) or snapshot != launch_defaults(folder, config):
+                sys.exit("Team settings changed during launch. Retry.")
+            if sp.run(["tmux", "has-session", "-t", target], stderr=sp.DEVNULL).returncode == 0:
+                sys.exit("Team started concurrently. Reattach instead.")
+            if agy_check and panel.verify_agy() != agy_check:
+                panel.refuse_agy("The executable or version changed after the latest release check.")
+            panel.setup(folder, config, managed, review_history(folder))
+            live_config = {k: config[k] for k in ("names", "model", "sources", "files")}
+            if args.no_yolo or args.yolo or (config["default_yolo"] and not yolo):
+                live_config["sources"] = dict(config["sources"], yolo="command")
             sp.run(["tmux", "new-session", "-d", "-s", session, "-n", "dashboard", "-c", root,
                     "-e", f"HCOM_DIR={bus}", "-e", "HCOM_AUTO_TRUST_WORKSPACE=0",
-                    "-e", "HCO_COORDINATION=" + (inbox.VERSION if managed else "legacy"),
+                    "-e", "HCO_COORDINATION=" + (inbox.PANEL_VERSION if is_panel else inbox.VERSION if managed else "legacy"),
+                    "-e", "HCO_PANEL=" + json.dumps(live_config, separators=(",", ":")),
                     "-e", "HCO_PERMISSION_MODE=" + ("yolo" if yolo else "default"),
                     "-e", f"PATH={os.environ['PATH']}", shlex.quote(hcom)], check=True)
+            if snapshot:
+                ctx.write(folder / "launch.json", dict(snapshot, team=ctx.session_key(folder, session)))
+            elif (folder / "launch.json").exists():
+                ctx.write(folder / "launch.json", {})
         if yolo:
             sp.run(["tmux", "set-option", "-t", session, "status-left",
                     "#[bg=red,fg=white,bold] YOLO #[default] "], check=True)
-        window("review", root, "codex", "--run-here", "--tag", "review",
-               *codex_args, "--hcom-system-prompt", reviewer)
+        for role, client in roles.items():
+            prompt = common + panel.instructions(command, roles, role) if is_panel else reviewer
+            flags = codex_args if client == "codex" else claude_args
+            if client == "agy":
+                if panel.agy_identity() != agy_check[0]:
+                    panel.refuse_agy("The executable changed during team startup. Inspect the partial team.")
+                window(role, root, client, "--run-here", "--tag", panel.tag(role),
+                       "--model", config["model"], *flags, notes=prompt)
+                continue
+            option = "--append-system-prompt" if client == "claude" else "--hcom-system-prompt"
+            window(role, root, client, "--run-here", "--tag", panel.tag(role), *flags, option, prompt)
         window("lead", root, "claude", "--run-here", "--tag", "lead",
                *claude_args, "--append-system-prompt", lead, *initial)
         sp.run(["tmux", "select-window", "-t", session + ":lead"], check=True)
@@ -1256,5 +1653,5 @@ def main():
 if __name__ == "__main__":
     try:
         main()
-    except (OSError, sp.SubprocessError, ValueError, argparse.ArgumentTypeError, sqlite3.Error, KeyError) as error:
+    except (OSError, sp.SubprocessError, ValueError, argparse.ArgumentTypeError, sqlite3.Error, KeyError, EOFError) as error:
         sys.exit(str(error))

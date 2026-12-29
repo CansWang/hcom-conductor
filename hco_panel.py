@@ -1,0 +1,819 @@
+"""Saved team settings and the managed review panel protocol."""
+
+from datetime import datetime, timezone
+import hashlib
+import json
+import os
+import re
+import shutil
+import stat
+import subprocess as sp
+import sys
+
+import hco_context as ctx
+import hco_inbox as inbox
+
+CLIENTS = ("agy", "codex", "claude")
+NEON = "gemini-4-neon-xhigh"
+MIN_AGY = (1, 5, 31)  # First CLI fix for full task-log rewrites (antigravity-cli#1641).
+AGY_REPO = "google-antigravity/antigravity-cli"
+AGY_LATEST = f"https://api.github.com/repos/{AGY_REPO}/releases/latest"
+RELEASE_NUMBER = rb"v?(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})"
+ACTIONS = (
+    "status",
+    "open",
+    "draft",
+    "allocate",
+    "result",
+    "challenge",
+    "respond",
+    "propose",
+    "confirm",
+    "deliver",
+    "wait",
+    "signal",
+    "wake",
+    "cancel",
+)
+ACTIVE = "panel/current"
+
+
+def require(test, message):
+    if not test:
+        raise ValueError(message)
+
+
+def seats(names):
+    require(
+        isinstance(names, list)
+        and names
+        and all(n in CLIENTS for n in names)
+        and len(set(names)) == len(names),
+        "Expected distinct reviewers from agy,codex,claude",
+    )
+    return {"review" if i == 0 else "review-" + name: name for i, name in enumerate(names)}
+
+
+def tag(role):
+    return role.replace("review-", "r")
+
+
+def settings(path, *, required=False, fingerprints=None):
+    if not path.is_symlink() and not path.exists():
+        require(not required, f"Missing launch profile: {path}")
+        return {}
+    for item in (path.parent.parent if path.parent.name != ".hcom-local" else path.parent, path.parent, path):
+        info = item.lstat()
+        require(
+            not stat.S_ISLNK(info.st_mode) and info.st_uid == os.getuid() and not info.st_mode & 0o022,
+            f"Unsafe ownership or permissions on {item}. Check owner and remove group/other write access (chmod go-w).",
+        )
+    require(
+        stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_size <= 65536,
+        f"Expected a small unlinked regular file at {path}",
+    )
+    try:
+        import tomllib
+    except ImportError:
+        raise ValueError(f"{path} needs Python 3.11+")
+    with open(path, "rb", opener=lambda name, flags: os.open(name, flags | os.O_NOFOLLOW)) as f:
+        try:
+            raw = f.read(65537)
+            require(len(raw) <= 65536, "profile exceeds 64 KiB")
+            data = tomllib.loads(raw.decode("utf-8"))
+            if fingerprints is not None:
+                fingerprints.append(hashlib.sha256(raw).hexdigest())
+        except ValueError as error:
+            raise ValueError(f"{path}: {error}") from error
+    require(type(data.get("version")) is int and data["version"] == 1, f"{path}: expected version = 1")
+    unknown = data.keys() - {"version", "yolo", "review", "max_workers", "plan_reviews",
+                            "final_reviews", "coordination", "context"}
+    require(not unknown, f"{path}: unknown settings {unknown}")
+    if "yolo" in data:
+        require(type(data["yolo"]) is bool, f"{path}: yolo must be true or false")
+    for field in ("max_workers", "plan_reviews", "final_reviews"):
+        minimum = 0 if field == "max_workers" else 1
+        if field in data:
+            require(type(data[field]) is int and data[field] >= minimum, f"{path}: {field} needs an integer >= {minimum}")
+    if "coordination" in data:
+        require(data["coordination"] in ("managed", "legacy"), f"{path}: coordination needs managed or legacy")
+    if "context" in data:
+        context = data["context"]
+        require(isinstance(context, dict), f"{path}: expected [context]")
+        unknown = context.keys() - {"mode", "interval", "prepare_threshold"}
+        require(not unknown, f"{path}: unknown context settings {unknown}")
+        if "mode" in context:
+            require(context["mode"] in ctx.MODES, f"{path}: invalid context.mode")
+        for key, high in (("prepare_threshold", 100), ("interval", 3600)):
+            if key in context:
+                require(type(context[key]) is int and 1 <= context[key] <= high,
+                        f"{path}: context.{key} needs an integer from 1 to {high}")
+    if "review" in data:
+        review = data["review"]
+        require(
+            isinstance(review, dict) and not review.keys() - {"reviewers", "chair", "agy_model"},
+            f"{path}: invalid [review] settings",
+        )
+        names = review.get("reviewers")
+        seats(names)
+        chair = review.get("chair", names[0])
+        require(chair in names, f"{path}: chair must be a reviewer")
+        review["reviewers"] = [chair] + [n for n in names if n != chair]
+        if "agy_model" in review:
+            validate_model(review["agy_model"], names)
+    return data
+
+
+def validate_model(model, names):
+    require(
+        "agy" in names
+        and isinstance(model, str)
+        and re.fullmatch(r"gemini-[a-z0-9.-]+", model)
+        and "orchestrator" not in model,
+        "agy_model needs an agy seat and a direct Gemini model ID",
+    )
+
+
+def config(folder, args):
+    saved = {}
+    sources = {}
+    files = []
+    fingerprints = []
+    paths = [folder.parent / "team.toml", folder / "team.toml"]
+    if args.config is not None:
+        paths = [folder.parent / args.config]
+    for path in paths:
+        values = settings(path, required=args.config is not None, fingerprints=fingerprints)
+        if values:
+            root = folder.parent.parent
+            require(
+                sp.run(["git", "-C", root, "check-ignore", "-q", path]).returncode == 0
+                and not ctx.run("git", "-C", root, "ls-files", "--", path),
+                f"Settings must be Git-ignored and untracked: {path}",
+            )
+            source = str(path.relative_to(folder.parent))
+            files.append(source)
+            for key, value in values.items():
+                if key == "version":
+                    continue
+                if key == "context":
+                    for field, item in value.items():
+                        name = {"mode": "context", "interval": "context_interval"}.get(field, field)
+                        saved[name] = item
+                        sources[name] = source
+                else:
+                    saved[key] = value
+                    sources[key] = source
+    review = saved.get("review", {})
+    if "agy_model" in review:
+        sources["model"] = sources["review"]
+    if args.panel or args.reviewers is not None:
+        roster = list(CLIENTS) if args.panel else args.reviewers.split(",")
+        review = dict(review, reviewers=roster) if "agy" in roster else {"reviewers": roster}
+        sources["review"] = "command"
+        if "agy" not in roster:
+            sources.pop("model", None)
+    names = review.get("reviewers", ["codex"])
+    seats(names)
+    model = review.get("agy_model", NEON if "agy" in names else None)
+    if args.agy_model is not None:
+        model = args.agy_model
+        sources["model"] = "command"
+    if model is not None:
+        validate_model(model, names)
+    options = {}
+    for key in ("max_workers", "plan_reviews", "final_reviews", "coordination",
+                "context", "prepare_threshold", "context_interval"):
+        if getattr(args, key) is not None:
+            options[key] = getattr(args, key)
+            sources[key] = "command"
+        elif key in saved:
+            options[key] = saved[key]
+    return dict(names=names, model=model, default_yolo=saved.get("yolo", False),
+                sources=sources, files=files, options=options, fingerprints=fingerprints)
+
+
+def permissions(config, args):
+    if args.no_yolo:
+        return False
+    if not config["default_yolo"]:
+        return args.yolo
+    require(sys.stdin.isatty(), "Saved YOLO needs interactive confirmation. Use --no-yolo instead.")
+    print(
+        f"WARNING: {config['sources']['yolo']} defaults to YOLO for {args.project}. "
+        f"Claude lead and workers, reviewers {','.join(config['names'])}. "
+        "Tool permissions skipped. Codex also loses sandbox protection.",
+        flush=True,
+    )
+    for label in ("Use YOLO?", "Confirm YOLO for this run?"):
+        try:
+            answer = input(label + " [Enter=yes, no=normal permissions] ").strip().lower()
+        except (KeyboardInterrupt, EOFError):
+            raise SystemExit("Launch cancelled.")
+        if answer not in ("", "y", "yes"):
+            print("Using normal permissions for this run. Saved settings unchanged.", flush=True)
+            return False
+    return True
+
+
+def refuse_agy(reason):
+    minimum = ".".join(map(str, MIN_AGY))
+    raise ValueError(
+        f"WARNING: refusing to launch agy. {reason} Older clients can cause excessive disk writes "
+        f"and SSD wear. HCO requires the latest stable Antigravity CLI (minimum {minimum}). "
+        "Install or run 'agy update', "
+        "check 'agy --version', then retry or select --reviewers codex,claude."
+    )
+
+
+def agy_identity():
+    path = shutil.which("agy")
+    if not path or not os.path.isabs(path):
+        refuse_agy("Cannot verify agy on PATH. Use an absolute PATH entry.")
+    try:
+        info = os.stat(path)
+    except OSError:
+        refuse_agy("Cannot inspect the agy executable.")
+    return path, info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def verify_agy():
+    identity = agy_identity()
+    try:
+        raw = sp.check_output([identity[0], "--version"], stdin=sp.DEVNULL, stderr=sp.STDOUT, timeout=5)
+    except (OSError, sp.SubprocessError):
+        refuse_agy("Could not verify 'agy --version'.")
+    # Match one stable CLI release, never an embedded language-server or update version.
+    match = re.fullmatch(rb"(?:(?:agy|antigravity cli)(?: version)?:?[ \t]+)?" + RELEASE_NUMBER,
+                         raw.strip(), re.I)
+    if not match:
+        refuse_agy("Unverified version. Expected one stable release such as 1.5.31.")
+    version = tuple(map(int, match.groups()))
+    if version < MIN_AGY:
+        refuse_agy("Detected " + ".".join(map(str, version)) + ".")
+    if agy_identity() != identity:
+        refuse_agy("The executable changed during verification.")
+    return identity, version
+
+
+def latest_agy():
+    """Fetch one release per fresh Gemini team. Never use a cached or offline fallback."""
+    try:
+        # Ignore user curl options and reject redirects, partial responses and HTTP errors.
+        raw = sp.check_output(
+            ["curl", "-q", "--silent", "--proto", "=https", "--max-time", "6",
+             "--max-filesize", "1048576", "--header", "Cache-Control: no-cache",
+             "--header", "Accept: application/vnd.github+json", "--write-out", "\\n%{http_code}",
+             AGY_LATEST], stdin=sp.DEVNULL, stderr=sp.DEVNULL, timeout=8,
+        )
+    except (OSError, sp.SubprocessError):
+        refuse_agy("Latest release check failed. Check curl and connectivity to api.github.com.")
+    body, _, status = raw.rpartition(b"\n")
+    if status != b"200":
+        code = status.decode() if re.fullmatch(rb"[0-9]{3}", status) else "unknown"
+        refuse_agy(f"Cannot check the latest release on GitHub (HTTP {code}). Retry later.")
+    try:
+        release = json.loads(body)
+    except (ValueError, RecursionError):
+        refuse_agy("GitHub returned invalid release data.")
+    tag = release.get("tag_name") if isinstance(release, dict) else None
+    match = re.fullmatch(RELEASE_NUMBER, tag.encode("ascii")) if isinstance(tag, str) and tag.isascii() else None
+    if (not match or release.get("draft") is not False or release.get("prerelease") is not False
+            or release.get("html_url") != f"https://github.com/{AGY_REPO}/releases/tag/{tag}"):
+        refuse_agy("GitHub did not identify a verified stable Antigravity CLI release.")
+    return tuple(map(int, match.groups()))
+
+
+def preflight(config, yolo):
+    if "agy" in config["names"]:
+        identity, installed = verify_agy()
+        latest = latest_agy()
+        if installed != latest:
+            refuse_agy(f"Installed {'.'.join(map(str, installed))}, latest stable {'.'.join(map(str, latest))}.")
+    for name in config["names"]:
+        require(shutil.which(name), f"Missing reviewer executable: {name}")
+    if "agy" not in config["names"]:
+        return
+    help_text = sp.check_output(["agy", "--help"], text=True, stderr=sp.STDOUT, timeout=12)
+    require(
+        "--model" in help_text and (not yolo or "--dangerously-skip-permissions" in help_text),
+        "Antigravity does not support the requested flags",
+    )
+    require(
+        "agy" in sp.check_output(["hcom", "agy", "--help"], text=True, stderr=sp.STDOUT, timeout=12),
+        "HCOM Antigravity adapter unavailable",
+    )
+    listing = sp.check_output(["agy", "models"], text=True, timeout=20)
+    require(
+        config["model"] in {line.split()[0] for line in listing.splitlines() if line.strip()},
+        f"Model {config['model']} unavailable. Check agy models or sign in.",
+    )
+    return identity, installed
+
+
+def live(session):
+    result = sp.run(
+        ["tmux", "show-environment", "-t", "=" + session, "HCO_PANEL"],
+        text=True,
+        capture_output=True,
+        timeout=5,
+    )
+    value = result.stdout.strip().partition("=")[2]
+    if not value:
+        return dict(names=["codex"], model=None, sources={})
+    data = json.loads(value)
+    seats(data["names"])
+    return data
+
+
+def enabled(folder):
+    if not (folder / "coordination").exists():
+        return False
+    with inbox.database(folder, readonly=True) as db:
+        return inbox.get(db, "panel/enabled") == "yes"
+
+
+def now():
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def current(db):
+    return json.loads(inbox.get(db, ACTIVE, "null"))
+
+
+def setup(folder, config, managed, history):
+    panel = config["names"] != ["codex"]
+    require(managed or not panel, "Panel needs managed coordination. Start with --coordination managed.")
+    if managed:
+        with inbox.database(folder) as db:
+            state = current(db)
+            if state and any(row["request"] == state["request"] for row in history):
+                inbox.put(db, ACTIVE, "null")
+                state = None
+            require(
+                not state, "Unfinished panel. Inspect --panel-action status and reconcile or cancel first."
+            )
+            inbox.put(db, "panel/enabled", "yes" if panel else "no")
+
+
+def content(data, field):
+    body = data.get(field)
+    require(isinstance(body, str) and body.strip(), f"Missing nonempty {field}")
+    return body.strip()
+
+
+def digest(report):
+    return hashlib.sha256(report.encode()).hexdigest()
+
+
+def outcome(state):
+    unresolved = state["challenges"].keys() - state["responses"].keys()
+    reject = any(r["verdict"] == "CHANGES" or r["blockers"] for r in state["results"].values())
+    return "CHANGES" if unresolved or reject else "APPROVED"
+
+
+def render(state):
+    proposal = state["proposal"]
+    lines = [
+        f"**TL;DR** {outcome(state)} · {state['stage']} · `{state['revision']}`",
+        "## Panel recommendation",
+        content(proposal, "recommendation"),
+        "## Findings and evidence",
+        content(proposal, "findings"),
+        "## Verification",
+        content(proposal, "verify"),
+        "## Dissent and limits",
+        content(proposal, "dissent"),
+        "## Reviewer verdicts",
+    ]
+    for role, model in state["seats"].items():
+        result = state["results"][role]
+        lines.append(f"- {model} ({role}) — {result['verdict']}")
+        if result["blockers"]:
+            lines.append("Open blockers — " + result["blockers"])
+    for role, objection in state["challenges"].items():
+        lines.extend([f"### Challenge from {role}", objection, state["responses"].get(role, "Unresolved")])
+    return "\n\n".join(lines) + "\n"
+
+
+def verified(state):
+    roles = set(state["seats"])
+    names = [state["seats"]["review"]] + [v for k, v in state["seats"].items() if k != "review"]
+    require(
+        state.get("version") == 1
+        and seats(names) == state["seats"]
+        and all(set(state[k]) == roles for k in ("drafts", "tasks", "results", "confirmations"))
+        and all(r["verdict"] in ("APPROVED", "CHANGES") for r in state["results"].values())
+        and state["report"] == render(state)
+        and set(state["confirmations"].values()) == {digest(state["report"])},
+        "Incomplete panel or report changed. Verify every seat and confirmation.",
+    )
+    return outcome(state)
+
+
+def report_path(state):
+    return f"reviews/panel/{state['stage']}/{state['request']}/CRITIQUE.md"
+
+
+def publish(folder, state):
+    path = folder / report_path(state)
+    for parent in reversed(path.parents[:4]):
+        require(not parent.is_symlink(), "Unsafe critique directory")
+        parent.mkdir(mode=0o700, exist_ok=True)
+    require(not path.is_symlink(), "Unsafe critique path")
+    if path.exists():
+        require(path.is_file() and path.read_text() == state["report"], "Existing critique differs")
+    else:
+        import tempfile
+
+        with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as f:
+            f.write(state["report"])
+        os.replace(f.name, path)
+
+
+def envelope(state):
+    verdict = verified(state)
+    brief = " ".join(state["proposal"]["recommendation"].split())[:450]
+    count = sum(bool(r["blockers"]) for r in state["results"].values())
+    return dict(
+        id=f"panel-{state['request']}",
+        to=["lead"],
+        kind="review",
+        stage=state["stage"],
+        revision=state["revision"],
+        reply_to=state["request"],
+        text=f"{verdict} {state['revision']} | {count} seats with blockers | {brief}\n"
+        f"{report_path(state)} | sha256 {digest(state['report'])}",
+    )
+
+
+def step(state, role, action, data):
+    """One transactional reviewer action. Return only the seats needing a wake-up."""
+    members = set(state["seats"])
+    if action == "signal":
+        require(
+            role in members | {"lead"} and data.get("request") == state["request"] and not state.get("sent"),
+            "Wrong sender, request or closed round",
+        )
+        event = content(data, "event")
+        evidence = content(data, "evidence")
+        signals = state.setdefault("signals", {}).setdefault(role, {})
+        if event in signals:
+            require(signals[event] == evidence, "Conflicting evidence for the same event")
+            return set()
+        signals[event] = evidence
+        state["updated"] = now()
+        ready = {r for r, w in state["waits"].items() if w["owner"] == role and w["event"] == event}
+        for r in ready:
+            del state["waits"][r]
+        return ready
+    require(role in members, "Only appointed reviewers may submit panel evidence")
+    require(data.get("request") == state["request"], "Wrong panel request")
+    chair = role == "review"
+    if action in ("allocate", "propose", "respond", "deliver"):
+        require(chair, "Chair action required")
+    require(not state.get("sent") or action == "deliver", "Report sealed for delivery")
+    state["updated"] = now()
+    state["waits"].pop(role, None)
+    if action == "wait":
+        wait = {k: content(data, k) for k in ("owner", "reason", "event", "next")}
+        require(wait["owner"] in members | {"lead"}, "Unknown dependency owner")
+        if wait["event"] in state.get("signals", {}).get(wait["owner"], {}):
+            return {role}
+        state["waits"][role] = wait
+        return set()
+    if action == "draft":
+        require(role not in state["drafts"], "Draft already sealed")
+        state["drafts"][role] = content(data, "text")
+        return {"review"} if members == state["drafts"].keys() else set()
+    require(members == state["drafts"].keys(), "Waiting for independent drafts")
+    if action == "allocate":
+        tasks = data.get("tasks")
+        require(
+            not state["tasks"] and isinstance(tasks, dict) and tasks.keys() == members,
+            "Allocate exactly one work package per seat, once",
+        )
+        state["tasks"] = {r: content(tasks, r) for r in members}
+        return members - {"review"}
+    require(state["tasks"], "Waiting for test allocation")
+    if action == "result":
+        require(role not in state["results"], "Result already sealed")
+        require(
+            data.get("verdict") in ("APPROVED", "CHANGES") and isinstance(data.get("blockers"), str),
+            "Supply verdict APPROVED or CHANGES and blockers (empty string if none)",
+        )
+        state["results"][role] = dict(
+            text=content(data, "text"), verdict=data["verdict"], blockers=data["blockers"].strip()
+        )
+        return {"review"} if members == state["results"].keys() else set()
+    require(members == state["results"].keys(), "Waiting for all results")
+    if action == "challenge":
+        require(role not in state["challenges"], "Challenge already filed")
+        state["challenges"][role] = content(data, "text")
+    elif action == "respond":
+        peer = data.get("role")
+        require(peer in state["challenges"] and peer not in state["responses"], "Expected open challenge")
+        state["responses"][peer] = content(data, "text")
+    elif action == "propose":
+        state["proposal"] = {k: content(data, k) for k in ("recommendation", "findings", "verify", "dissent")}
+    elif action == "confirm":
+        require(
+            state.get("report") and data.get("sha256") == digest(state["report"]),
+            "Read and confirm the exact proposed critique",
+        )
+        state["confirmations"][role] = data["sha256"]
+        return {"review"} if members == state["confirmations"].keys() else set()
+    elif action == "deliver":
+        verified(state)
+        state["sent"] = True
+        return set()
+    else:
+        raise ValueError("Unknown panel action")
+    state["confirmations"] = {}
+    if "proposal" in state:
+        state["report"] = render(state)
+    return {"review"} if action == "challenge" else members - {role}
+
+
+def route(db, agents, event, sender, recipient):
+    row = db.execute(
+        "SELECT *"
+        + inbox.JOIN
+        + """
+        WHERE generation=? AND event=? AND recipient=? AND owner=? AND author=?
+          AND transport='routed'""",
+        (inbox.get(db, "generation"), event, recipient, agents[recipient][0], agents[sender][0]),
+    ).fetchone()
+    require(
+        row and row["state"] not in ("CANCELLED", "FAILED", "SUPERSEDED"),
+        f"Missing verified receipt for {sender} to {recipient} at event {event}",
+    )
+    body = json.loads(row["body"])
+    require(body.get("kind") == "review" and body.get("to") == [recipient], "Invalid review route")
+    return body
+
+
+def identities(agents, roles):
+    missing = (roles.keys() | {"lead"}) - agents.keys()
+    require(not missing, f"Missing sessions {missing}. Check the team before resuming.")
+    owners = {r: agents[r][0] for r in ["lead", *roles]}
+    require(len(set(owners.values())) == len(owners), "Duplicate reviewer identity")
+    return owners
+
+
+def check_target(state, agents, team, revision, base):
+    owners = identities(agents, state["seats"])
+    # An idle Codex launch may acquire its conversation ID on its first notice.
+    for role, launch in list(state.get("starting", {}).items()):
+        agent = agents[role][1]
+        require(inbox.launch_key(team, agent) == launch, "Reviewer changed before registration")
+        if agent.get("session_id"):
+            state["owners"][role] = owners[role]
+            state["starting"].pop(role)
+            if role in state["notify"]:
+                state["notify"][role] = owners[role]
+    require(
+        state["team"] == team and state["owners"] == owners,
+        "Team changed. Inspect saved evidence and cancel the interrupted request before reissuing.",
+    )
+    require(
+        state["revision"] == revision(state["stage"]) and state["base"] == base,
+        "Superseded target. Cancel this attempt and request a fresh review.",
+    )
+
+
+def summary(state):
+    if not state:
+        return "No active panel round"
+    roles = state["seats"].keys()
+    waiting = "lead to archive" if state.get("sent") else "chair to deliver"
+    for key, desc in (
+        ("drafts", "drafts"),
+        ("tasks", "test assignments"),
+        ("results", "results"),
+        ("confirmations", "report confirmations"),
+    ):
+        missing = sorted(roles - state[key].keys())
+        if missing:
+            waiting = f"{desc} from {', '.join(missing)}"
+            if key == "tasks" or (key == "confirmations" and not state.get("report")):
+                waiting = "chair to allocate" if key == "tasks" else "chair to propose critique"
+            break
+    return (
+        f"{state['stage']} #{state['request']} {state['revision'][:12]} waiting for {waiting}"
+        f" | {state['updated']} | dependencies {json.dumps(state['waits'])}"
+    )
+
+
+def wake(folder, session, team, agents):
+    with inbox.gate(folder, team) as holds, inbox.database(folder) as db:
+        state = current(db)
+        if not state or state["team"] != team or inbox.get(db, "gap"):
+            return
+        notices = {}
+        for role, key in list(state["notify"].items()):
+            if key in holds or role not in agents or agents[role][0] != key:
+                continue
+            notices[role] = agents[role][1]["name"]
+            del state["notify"][role]
+        if notices:
+            inbox.put(db, ACTIVE, json.dumps(state))
+    env = {k: v for k, v in os.environ.items() if not k.startswith("HCOM_")}
+    env["HCOM_DIR"] = str(folder / "bus")
+    for role, name in notices.items():
+        try:
+            require(ctx.session_key(folder, session) == team, "Team changed")
+            sp.run(
+                [
+                    "hcom",
+                    "send",
+                    "--from",
+                    "hco-panel",
+                    "@" + name,
+                    "--intent",
+                    "request",
+                    "--",
+                    f"Panel #{state['request']} updated. At a safe boundary run "
+                    f"hco {folder.name} --panel-action status and follow your assigned step.",
+                ],
+                env=env,
+                timeout=8,
+                check=True,
+                stdout=sp.DEVNULL,
+            )
+        except ctx.ERRORS:
+            print(
+                f"Saved. Wake-up uncertain for {role}. Check status and use --panel-action wake.",
+                file=sys.stderr,
+            )
+
+
+def command(folder, session, action, revision, history, can_open=None):
+    require((folder / "coordination").exists(), "Panel requires managed coordination")
+    inside = bool(os.environ.get("HCOM_PROCESS_ID"))
+    if action == "cancel":
+        require(not inside and sys.stdin.isatty(), "Only an interactive operator may cancel")
+        with inbox.database(folder, readonly=True) as db:
+            original = current(db)
+        require(original, "No active attempt")
+        print(summary(original))
+        require(input("Enter to supersede and retain evidence, anything else to cancel: ") == "", "Cancelled")
+        with inbox.database(folder) as db:
+            require(current(db) == original, "Attempt changed. Inspect again.")
+            inbox.put(db, f"panel/superseded/{original['request']}", json.dumps(original))
+            inbox.put(db, ACTIVE, "null")
+        print("Evidence retained. Resolve old inbox deliveries before a new request.")
+        return
+    if action == "status" and not inside:
+        with inbox.database(folder, readonly=True) as db:
+            state = current(db)
+            print(summary(state))
+            print(json.dumps(state, indent=2))
+        return
+    if not inside:
+        require(action == "wake", "Run panel submissions inside the assigned session")
+        os.environ["HCOM_DIR"] = str(folder / "bus")
+    data = {} if action in ("status", "wake") else inbox.read_input()
+    team = ctx.session_key(folder, session)
+    config = live(session)
+    roles = seats(config["names"])
+    require(inbox.live("=" + session) and config["names"] != ["codex"], "No managed review panel")
+    agents = inbox.roster(session, starting=True)
+    actor = inbox.actor(agents) if inside else None
+    if actor:
+        require(agents[actor][1].get("session_id"), "Session registration pending")
+    require(
+        actor in roles or action == "wake" or (actor == "lead" and action in ("status", "signal")),
+        "Assigned panel seat required",
+    )
+    base = ctx.run("git", "-C", folder.parent.parent, "rev-parse", "--verify", "HEAD^{commit}")
+    with inbox.gate(folder, team) as holds, inbox.database(folder) as db:
+        inbox.import_events(folder, db, agents)
+        state = current(db)
+        if action == "status":
+            if state:
+                check_target(state, agents, team, revision, base)
+                print(summary(state))
+                if actor == "lead":
+                    return
+                if state["drafts"].keys() != state["seats"].keys():
+                    state["drafts"] = {r: t if r == actor else "[sealed]" for r, t in state["drafts"].items()}
+                if state.get("report"):
+                    state["sha256"] = digest(state["report"])
+            print(json.dumps(state, indent=2))
+            return
+        require(not inbox.get(db, "gap"), "Reconcile HCOM history before proceeding")
+        if action == "open":
+            require(agents[actor][0] not in holds, "Finish context recovery before starting review")
+            require(actor == "review" and not state, "Only the chair may open one attempt at a time")
+            event = data.get("request")
+            require(
+                type(event) is int
+                and event > (history[-1]["reply"] if history else 0)
+                and not inbox.get(db, f"panel/superseded/{event}"),
+                "Expected a fresh request event",
+            )
+            body = route(db, agents, event, "lead", "review")
+            if can_open:
+                can_open(body["stage"])
+            require(body.get("base") == base and not body.get("reply_to"), "Review base mismatch")
+            state = dict(
+                version=1,
+                team=team,
+                seats=roles,
+                model=config["model"],
+                owners=identities(agents, roles),
+                stage=body["stage"],
+                revision=body["revision"],
+                base=base,
+                request=event,
+                request_text=body["text"],
+                updated=now(),
+                drafts={},
+                tasks={},
+                results={},
+                challenges={},
+                responses={},
+                confirmations={},
+                waits={},
+                notify={},
+            )
+            state["starting"] = {
+                r: inbox.launch_key(team, agents[r][1]) for r in roles if not agents[r][1].get("session_id")
+            }
+            targets = roles.keys() - {"review"}
+        else:
+            require(state, "No active panel round")
+        check_target(state, agents, team, revision, base)
+        if action == "wake":
+            targets = roles.keys() - {actor}
+        elif action != "open":
+            if action == "draft":
+                require(agents[actor][0] not in holds, "Finish context recovery before starting a draft")
+            targets = step(state, actor, action, data)
+        state["notify"].update({r: state["owners"][r] for r in targets})
+        inbox.put(db, ACTIVE, json.dumps(state))
+        print(summary(state))
+    if action == "deliver":
+        publish(folder, state)
+        return inbox.command(folder, session, ["send"], revision, payload=envelope(state))
+    if targets:
+        wake(folder, session, team, agents)
+
+
+def for_archive(folder, session, row, revision):
+    """Recheck both managed receipts and the live target before accepting the chair's reply."""
+    os.environ["HCOM_DIR"] = str(folder / "bus")
+    team = ctx.session_key(folder, session)
+    agents = inbox.roster(session)
+    require(inbox.actor(agents) == "lead", "Only the implementation lead records a panel review")
+    with inbox.database(folder, readonly=True) as db:
+        state = current(db)
+        require(state and state.get("sent") and not inbox.get(db, "gap"), "No verified panel delivery")
+        check_target(
+            state,
+            agents,
+            team,
+            revision,
+            ctx.run("git", "-C", folder.parent.parent, "rev-parse", "--verify", "HEAD^{commit}"),
+        )
+        require(all(row[k] == state[k] for k in ("request", "stage", "revision")), "Wrong panel round")
+        original = route(db, agents, row["request"], "lead", "review")
+        require(
+            original["text"] == state["request_text"]
+            and route(db, agents, row["reply"], "review", "lead") == envelope(state),
+            "Wrong linked critique or sender",
+        )
+    publish(folder, state)
+    return state
+
+
+def instructions(command, roles, role):
+    cli = command + " --panel-action"
+    if role == "lead":
+        return (
+            f" Independent panel {roles}. Send a single managed review request to review, "
+            "including base (full HEAD commit in the JSON), revision and stage. Save your own assessment "
+            "before reading the panel critique. Read the single CRITIQUE.md, address every finding, "
+            "then --record-review using stage, revision, request, reply, lead, assessment, response, "
+            "resolution only. HCO derives panel votes. Complete the verdict inbox item. "
+            f"For tests awaited by the panel use {cli} signal with JSON request, event and evidence reference."
+        )
+    return (
+        f" You are {role} on {roles}. 'review' is the working chair. Stay idle until assigned. "
+        "Never edit project files, launch more reviewers, or message the implementation lead individually. "
+        f"Run {cli} status on notices and after recovery. Actions use {cli} ACTION with one JSON object "
+        "on stdin including request (integer original lead HCOM event) every time. Chair: claim the "
+        "managed request and use open. All: independently inspect the exact revision, draft with text "
+        "(risks and checks). Wait until all drafts are saved. Chair: allocate with tasks mapping each "
+        "role to a work package, including yourself. Share expensive tests, assign independent witnesses "
+        "for critical defects. All: run authorized probes in scratch, submit result with verdict "
+        "(APPROVED/CHANGES), blockers (string, empty if none), text (evidence, findings and fixes). "
+        "Use wait with owner role, reason, event and next update. Owners use signal with event and evidence. "
+        "Chair: after all results propose "
+        "with recommendation (joint fix, priority, tradeoffs), findings (IDs and diagrams), verify, "
+        "dissent (all nonempty strings). All: challenge once with text if needed, chair respond with "
+        "role and text. Verify representation, then confirm with sha256 from status even if dissenting. "
+        "Chair: after all confirmations use deliver once, check receipt, complete original inbox item. "
+        "Do not send another verdict. If stuck report the dependency. Use wake to retry a missing notice."
+    )

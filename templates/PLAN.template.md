@@ -22,6 +22,7 @@ Describe the integration order and when a dependent worker can start.
 
 ## Final review
 
-Define the end-to-end checks, failure cases and evidence that both reviewers should inspect.
+Define the end-to-end checks, failure cases and evidence for the lead and every assigned reviewer.
+Identify costly checks to share and high-risk cases to reproduce independently.
 Include a check for each outstanding planning finding recorded in STATUS.md.
 Keep final review decisions, failed tests and unresolved findings in STATUS.md so the plan revision stays unchanged.

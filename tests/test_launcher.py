@@ -8,6 +8,7 @@ import runpy
 import select
 import shlex
 import shutil
+import signal
 import sqlite3
 import subprocess as sp
 import tempfile
@@ -134,12 +135,14 @@ time.sleep(45)
         for name in ("codex", "claude"):
             (tools / name).symlink_to(fake)
 
-    def attach(self, repo, *args):
+    def attach(self, repo, *args, answers=b"", project="demo"):
         master, slave = pty.openpty()
         try:
-            with sp.Popen([APP, "demo", *args], cwd=repo, env=self.env,
+            with sp.Popen([APP, project, *args], cwd=repo, env=self.env,
                           stdin=slave, stdout=slave, stderr=slave) as client:
                 try:
+                    if answers:
+                        os.write(master, answers)
                     for _ in range(120):
                         if client.poll() is not None:
                             self.fail(os.read(master, 4096))
@@ -167,6 +170,174 @@ time.sleep(45)
                 return [json.loads(line)[2] for line in lines]
             time.sleep(.01)
         self.fail(f"Expected {count} launches, saw {len(lines)}")
+
+    def stop_team(self, *options):
+        """Real private tmux with clients that accept only the native quit keys."""
+        self.start_tmux()
+        fake = self.base / "bin/hcom"
+        fake.write_text('''#!/usr/bin/env python3
+import json, os, sys, tty
+from pathlib import Path
+home = Path(os.environ["HOME"])
+args = sys.argv[1:]
+if args == ["list", "--json"]:
+    print((home / "members").read_text())
+elif args[:1] == ["term"]:
+    draft = (home / "draft").exists()
+    print(json.dumps(dict(ready=True, prompt_empty=not draft, input_text="text" if draft else "")))
+else:
+    role = args[args.index("--tag")+1] if args else "dashboard"
+    tty.setraw(0)
+    with (home / "calls").open("a") as stream:
+        print(json.dumps(["", "", role]), file=stream)
+    for _ in range(1 if role=="dashboard" else 2):
+        if os.read(0,1) != bytes([4]):
+            (home / "wrong-input").touch()
+            sys.exit(1)
+    if role=="review" and (home / "refuse").exists():
+        import time
+        time.sleep(30)
+    with (home / "exits").open("a") as log:
+        print(role, file=log)
+''')
+        self.members = self.base / "members"
+        self.members.write_text("[]")
+        session, _ = self.attach(self.repo, "--context", "off", *options)
+        self.team_calls(3)
+        self.session = session
+        self.folder = self.local / "demo"
+        self.roster = []
+        for role in ("review", "lead"):
+            pane = self.cmd("tmux", "display-message", "-p", "-t", session+":"+role, "#{pane_id}").strip()
+            self.roster.append(dict(name=role+"-bird", tag=role, tool="claude" if role=="lead" else "codex",
+                                    session_id=role, launch_context=dict(process_id=role, pane_id=pane),
+                                    process_bound=True, status="listening", unread_count=0, held_count=0))
+        self.members.write_text(json.dumps(self.roster))
+        self.exits = self.base / "exits"
+        self.addCleanup(lambda: self.assertFalse((self.base / "wrong-input").exists()))
+
+    def test_stop_cli_and_stopped(self):
+        for options in [("--stop",), ("demo", "--dry-run"), ("demo", "--stop", "--remove"),
+                        ("demo", "goal", "--stop"), ("demo", "--stop", "--max-workers", "0"),
+                        ("demo", "--stop", "--context", "off"), ("demo", "--stop", "--coordination", "legacy"),
+                        ("demo", "--stop", "--yolo"), ("demo", "--stop")]:
+            self.cmd(APP, *options, fail=True)
+        self.assertFalse(self.local.exists())
+        self.start_tmux()
+        self.cmd(APP, "demo", "--init")
+        self.assertIn("already stopped", self.cmd(APP, "demo", "--stop"))
+
+    def test_stop_idle(self):
+        self.stop_team()
+        session = self.session
+        self.cmd("tmux", "new-session", "-d", "-s", "hc-aaaaaaaaaaaa-other", "-n", "work-1", "sleep 40")
+        kept = self.folder / "reports/keep.md"
+        kept.write_text("keep")
+        before = {p: p.read_bytes() for p in self.folder.rglob("*") if p.is_file()}
+        dry = self.cmd(APP, "demo", "--stop", "--dry-run")
+        self.assertIn("Dry run", dry)
+        self.assertIn("lead: idle", dry)
+        self.assertFalse(self.exits.exists())
+        self.assertIn("Stopped demo", self.cmd(APP, "demo", "--stop"))
+        self.assertEqual(self.exits.read_text().splitlines(), ["review", "lead", "dashboard"])
+        self.cmd("tmux", "has-session", "-t", "="+session, fail=True)
+        self.cmd("tmux", "has-session", "-t", "=hc-aaaaaaaaaaaa-other")
+        self.assertEqual(before, {p: p.read_bytes() for p in self.folder.rglob("*") if p.is_file()})
+
+    def test_stop_busy_checkpoint(self):
+        import hco_context as ctx
+        self.stop_team()
+        with patch.dict(os.environ, {**self.env, "HCOM_DIR": str(self.folder / "bus")}):
+            team = ctx.session_key(self.folder, self.session)
+            key = next(k for k, a in ctx.members(self.session).items() if a["role"] == "lead")
+        path = self.folder / "context"
+        ctx.write(path / "state.json", {"team":team, "agents":{key:{"phase":"recover"}}})
+        ctx.write(path / (key + ".json"), {"jobs":{"CI":"finished"}})
+        report = self.cmd(APP, "demo", "--stop", "--dry-run")
+        self.assertIn("context recover", report)
+        self.assertIn("job 'CI' finished", report)
+        self.assertIn("One confirmation", report)
+        self.cmd(APP, "demo", "--stop", stdin="stop\n", fail=True)
+        self.assertFalse(self.exits.exists())
+
+    def test_stop_before_first_turn(self):
+        self.stop_team()
+        self.roster[0]["session_id"] = ""
+        self.members.write_text(json.dumps(self.roster))
+        self.assertIn("review: idle", self.cmd(APP, "demo", "--stop", "--dry-run"))
+        self.assertFalse(self.exits.exists())
+
+    def test_stop_timeout_keeps_remaining_windows(self):
+        self.stop_team()
+        (self.base / "refuse").touch()
+        self.assertIn("review did not exit", self.stop_refusal())
+        self.assertFalse(self.exits.exists())
+        self.assertEqual(len(self.cmd("tmux", "list-panes", "-s", "-t", "="+self.session).splitlines()), 3)
+
+    def test_stop_single_confirmation(self):
+        self.stop_team("--coordination", "legacy")
+        self.roster[0].update(status="active")
+        self.roster[1].update(unread_count=1)
+        self.members.write_text(json.dumps(self.roster))
+        dry = self.cmd(APP, "demo", "--stop", "--dry-run")
+        self.assertIn("WARNING", dry)
+        self.assertIn("active", dry)
+        self.assertIn("unread_count=1", dry)
+        for answer in ("", " \n", "stop\n", "stop\nother\n"):
+            self.cmd(APP, "demo", "--stop", stdin=answer, fail=True)
+            self.assertFalse(self.exits.exists())
+        out = self.cmd(APP, "demo", "--stop", stdin="\n")
+        self.assertIn("Press Enter to stop demo", out)
+        self.assertEqual(self.exits.read_text().splitlines(), ["review", "lead", "dashboard"])
+
+    def stop_refusal(self, *options):
+        result = sp.run([APP, "demo", "--stop", *options], cwd=self.repo, env=self.env,
+                        input="\n", text=True, capture_output=True, timeout=25)
+        self.assertNotEqual(result.returncode, 0)
+        return result.stderr
+
+    def test_stop_worker_is_absolute(self):
+        self.stop_team()
+        self.cmd("tmux", "new-window", "-d", "-t", self.session+":", "-n", "work-A", "sleep 40")
+        self.assertIn("Zero workers", self.stop_refusal())
+        self.cmd("tmux", "set-option", "-p", "-t", self.session+":work-A", "@hco_task", "A")
+        self.cmd("tmux", "rename-window", "-t", self.session+":work-A", "renamed")
+        self.assertIn("Zero workers", self.stop_refusal("--dry-run"))
+        self.cmd("tmux", "kill-window", "-t", self.session+":renamed")
+        self.members.write_text(json.dumps(self.roster+[dict(tag="work", status="listening")]))
+        self.assertIn("Zero workers", self.stop_refusal())
+        self.assertFalse(self.exits.exists())
+
+    def test_stop_recheck_while_prompting(self):
+        self.stop_team()
+        self.roster[0]["held_count"] = 1
+        self.members.write_text(json.dumps(self.roster))
+        with sp.Popen([APP, "demo", "--stop"], cwd=self.repo, env=self.env,
+                      stdin=sp.PIPE, stdout=sp.PIPE, stderr=sp.PIPE, text=True) as proc:
+            try:
+                self.assertTrue(select.select([proc.stdout], [], [], 5)[0])
+                self.assertIn("0 workers", proc.stdout.readline())
+                self.cmd("tmux", "new-window", "-d", "-t", self.session+":", "-n", "work-X", "sleep 40")
+                out, err = proc.communicate("\n", timeout=5)
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertIn("Zero workers", err)
+                self.assertFalse(self.exits.exists())
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+
+    def test_stop_pending_and_unknown(self):
+        self.stop_team()
+        with sqlite3.connect(self.folder / "coordination/inbox.sqlite3") as db:
+            db.execute("INSERT INTO messages VALUES(1,'m','a','b','{}',0)")
+            db.execute("INSERT INTO deliveries(id,recipient,owner,state,transport) VALUES('m','lead','k','SAVED','waiting')")
+        self.assertIn("unfinished deliveries", self.cmd(APP, "demo", "--stop", "--dry-run"))
+        (self.base / "draft").touch()
+        self.assertIn("unsent input", self.stop_refusal())
+        (self.base / "draft").unlink()
+        self.members.write_text("[]")
+        self.assertIn("Cannot match", self.stop_refusal())
+        self.assertFalse(self.exits.exists())
 
     def test_saved_projects(self):
         self.start_tmux()
@@ -679,7 +850,7 @@ time.sleep(45)
         for event in (1, 3, 5):
             rev = self.check_stage("plan")
             self.archive_round("plan", rev, event, lead="CHANGES", codex="CHANGES",
-                               resolution="Check the load")
+                               resolution="R3-03 check load")
             (reviews.parent / "PLAN.md").write_text(f"Revised after event {event}")
         return tree, reviews, self.check_stage("plan")
 
@@ -694,7 +865,7 @@ time.sleep(45)
         log = reviews / "rounds.jsonl"
         original = log.read_bytes()
         self.cmd(APP, "demo", "--worker", "A", tree, fail=True)
-        self.cmd(APP, "demo", "--accept-plan", stdin=f"{rev[:12]} R3-03 check load\n")
+        self.cmd(APP, "demo", "--accept-plan", stdin="\n")
         self.assertEqual(original, log.read_bytes())
         self.assertIn("USER_ACCEPTED", self.cmd(APP, "demo", "-l"))
         self.assertIn("R3-03", self.cmd(APP, "demo", "--check-reviews", "plan"))
@@ -719,7 +890,7 @@ time.sleep(45)
 
     def test_accept_plan_stale_base_and_history(self):
         tree, reviews, rev = self.blocked_plan()
-        self.cmd(APP, "demo", "--accept-plan", stdin=f"{rev[:12]} open issue\n")
+        self.cmd(APP, "demo", "--accept-plan", stdin="\n")
         self.check_stage("plan", passed=True)
         branch = self.cmd("git", "branch", "--show-current").strip()
         self.cmd("git", "checkout", "--orphan", "different")
@@ -739,7 +910,16 @@ time.sleep(45)
         _, reviews, rev = self.blocked_plan()
         self.attach(self.repo)
         self.archive_round("plan", rev, 7, fail=True)
-        self.cmd(APP, "demo", "--extend-review", "plan", "1", stdin=f"{rev[:12]} verify load\n")
+        for answer in ("", "yes\n"):
+            self.cmd(APP, "demo", "--extend-review", "plan", "1", stdin=answer, fail=True)
+        self.assertFalse((reviews / "decisions.jsonl").exists())
+        out = self.cmd(APP, "demo", "--extend-review", "plan", "1", stdin="\n")
+        self.assertIn("3 → 4 rounds", out)
+        self.assertIn("Press Enter to confirm", out)
+        self.assertIn("previous version", out)
+        item = json.loads((reviews / "decisions.jsonl").read_text())
+        self.assertEqual(item["revision"], rev)
+        self.assertIn("R3-03 check load", item["findings"])
         self.assertEqual((self.local / ".review-limit").read_text(), "3")
         self.assertIn("ceiling 4", self.cmd(APP, "demo", "-l"))
         self.assertEqual(json.loads((reviews / "required.json").read_text()), {"plan": 3, "final": 2})
@@ -748,12 +928,12 @@ time.sleep(45)
         self.check_stage("plan")
         self.archive_round("plan", rev, 7, codex="CHANGES")
         self.archive_round("plan", rev, 9, fail=True)
-        self.cmd(APP, "demo", "--extend-review", "plan", "2", stdin=f"{rev[:12]} follow-up\n")
+        self.cmd(APP, "demo", "--extend-review", "plan", "2", stdin="\n")
         (reviews.parent / "PLAN.md").write_text("Revised scope")
         new = self.check_stage("plan")
         self.archive_round("plan", new, 9)
         self.assertIn("Plan APPROVED", self.cmd(APP, "demo", "--check-reviews", "plan"))
-        self.cmd(APP, "demo", "--accept-plan", stdin=f"{new[:12]} unnecessary\n", fail=True)
+        self.cmd(APP, "demo", "--accept-plan", stdin="\n", fail=True)
         self.assertIn("final: 0/2", self.cmd(APP, "demo", "--check-reviews", "final", fail=True))
 
     def test_decision_guards(self):
@@ -763,14 +943,14 @@ time.sleep(45)
         for args in (("--extend-review", "plan", "0"), ("--extend-review", "plan", "-1"),
                      ("--extend-review", "final", "1"), ("--accept-plan", "-j", "2"),
                      ("--accept-plan", "--init"), ("--accept-plan", "unrelated")):
-            self.cmd(APP, "demo", *args, stdin=f"{rev[:12]} unresolved\n", fail=True)
-        for note in ("", "\n", "yes\n", f"{rev[:12]}\n", "badrevision issue\n"):
+            self.cmd(APP, "demo", *args, stdin="\n", fail=True)
+        for note in ("", " \n", "yes\n", f"{rev[:12]}\n", "badrevision issue\n"):
             self.cmd(APP, "demo", "--accept-plan", stdin=note, fail=True)
         self.assertFalse(path.exists())
         self.cmd(APP, "other", "--init")
-        self.cmd(APP, "other", "--accept-plan", stdin=f"{rev[:12]} no reviews\n", fail=True)
+        self.cmd(APP, "other", "--accept-plan", stdin="\n", fail=True)
         path.symlink_to(self.ignore)
-        self.cmd(APP, "demo", "--accept-plan", stdin=f"{rev[:12]} issue\n", fail=True)
+        self.cmd(APP, "demo", "--accept-plan", stdin="\n", fail=True)
         self.assertEqual(self.ignore.read_text(), "/.hcom-local/\n")
         path.unlink()
         path.write_text('{"after":3,"action":"USER_ACCEPTED"}\n')
@@ -778,17 +958,48 @@ time.sleep(45)
 
     def test_new_decision_resets_final(self):
         _, reviews, rev = self.blocked_plan()
-        self.cmd(APP, "demo", "--accept-plan", stdin=f"{rev[:12]} issue A\n")
+        self.cmd(APP, "demo", "--accept-plan", stdin="\n")
         final = self.check_stage("final")
         self.archive_round("final", final, 7)
         (reviews.parent / "PLAN.md").write_text("Changed revision")
         new = self.check_stage("plan")
         self.archive_round("final", final, 9, fail=True)
-        self.cmd(APP, "demo", "--accept-plan", stdin=f"{new[:12]} issue B\n")
+        self.cmd(APP, "demo", "--accept-plan", stdin="\n")
+        latest = json.loads((reviews / "decisions.jsonl").read_text().splitlines()[-1])
+        self.assertIn("R3-03 check load", latest["findings"])
+        self.assertNotIn("Added regression coverage", latest["findings"])
         self.assertIn("final: 0/2", self.cmd(APP, "demo", "--check-reviews", "final", fail=True))
         self.archive_round("final", self.check_stage("final"), 9)
         self.assertIn("superseded", (reviews / "README.md").read_text())
         self.check_stage("final")
+
+    def test_decision_interrupt_and_legacy_findings(self):
+        _, reviews, _ = self.blocked_plan()
+        log = reviews / "rounds.jsonl"
+        rows = [json.loads(line) for line in log.read_text().splitlines()]
+        del rows[-1]["resolution"]
+        log.write_text("".join(json.dumps(row) + "\n" for row in rows))
+        original = log.read_bytes()
+        args = [APP, "demo", "--extend-review", "plan", "2"]
+        with sp.Popen(args, env=self.env, cwd=self.repo, stdin=sp.PIPE, stdout=sp.PIPE,
+                      stderr=sp.PIPE, text=True) as proc:
+            try:
+                self.assertTrue(select.select([proc.stdout], [], [], 5)[0])
+                proc.send_signal(signal.SIGINT)
+                self.assertNotEqual(proc.wait(timeout=5), 0)
+                self.assertIn("Decision cancelled", proc.stderr.read())
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+        self.assertFalse((reviews / "decisions.jsonl").exists())
+        out = self.cmd(*args, stdin="\n")
+        self.assertIn("3 → 5 rounds", out)
+        self.assertIn("Comment 6", out)
+        item = json.loads((reviews / "decisions.jsonl").read_text())
+        self.assertIn("Independent analysis", item["findings"])
+        self.assertIn("Comment 6", item["findings"])
+        self.assertNotIn("Comment 4", item["findings"])
+        self.assertEqual(log.read_bytes(), original)
 
     def test_decision_rechecks_during_confirmation(self):
         _, reviews, rev = self.blocked_plan()
@@ -796,9 +1007,9 @@ time.sleep(45)
                       stdin=sp.PIPE, stdout=sp.PIPE, stderr=sp.PIPE) as process:
             try:
                 self.assertTrue(select.select([process.stdout], [], [], 5)[0])
-                self.assertIn(rev, process.stdout.readline())
+                self.assertIn(rev[:12], process.stdout.readline())
                 (reviews.parent / "PLAN.md").write_text("Changed while reading the prompt")
-                _, error = process.communicate(f"{rev[:12]} issue\n", timeout=5)
+                _, error = process.communicate("\n", timeout=5)
                 self.assertNotEqual(process.returncode, 0)
                 self.assertIn("state changed", error)
                 self.assertFalse((reviews / "decisions.jsonl").exists())
@@ -826,7 +1037,10 @@ time.sleep(45)
                 self.assertIn("--extend-review final N", args[-1])
                 self.assertIn("live final ceiling", args[-1])
         original = (reviews / "rounds.jsonl").read_bytes()
-        self.cmd(APP, "demo", "--accept-final", stdin=f"{rev[:12]} Timeout test failed\n")
+        out = self.cmd(APP, "demo", "--accept-final", stdin="\n")
+        self.assertIn("Timeout test failed", out)
+        self.assertIn("Failed tests remain failures", out)
+        self.assertIn("Press Enter to confirm", out)
         result = self.cmd(APP, "demo", "--check-reviews", "final")
         self.assertIn("Plan APPROVED", result)
         self.assertIn("Final USER_ACCEPTED", result)
@@ -837,15 +1051,15 @@ time.sleep(45)
         self.assertIn("Timeout test failed", (reviews / "final/round-03.md").read_text())
         self.assertEqual((reviews / "rounds.jsonl").read_bytes(), original)
         self.assertEqual(json.loads((reviews / "decisions.jsonl").read_text())["stage"], "final")
-        self.cmd(APP, "demo", "--accept-final", stdin=f"{rev[:12]} duplicate\n", fail=True)
+        self.cmd(APP, "demo", "--accept-final", stdin="\n", fail=True)
 
     def test_final_acceptance_stale(self):
         reviews, rev = self.blocked_final()
-        self.cmd(APP, "demo", "--accept-final", stdin=f"{rev[:12]} risk\n")
+        self.cmd(APP, "demo", "--accept-final", stdin="\n")
         source = self.repo / "source"
         source.write_text("untracked")
         new = self.check_stage("final")
-        self.cmd(APP, "demo", "--accept-final", stdin=f"{new[:12]} changed\n", fail=True)
+        self.cmd(APP, "demo", "--accept-final", stdin="\n", fail=True)
         self.cmd("git", "add", source)
         self.check_stage("final")
         source.write_text("unstaged")
@@ -857,14 +1071,14 @@ time.sleep(45)
                  "commit", "--allow-empty", "-qm", "new base")
         self.check_stage("final")
         (reviews.parent / "PLAN.md").write_text("Changed scope")
-        self.cmd(APP, "demo", "--extend-review", "final", "1", stdin=f"{rev[:12]} stale\n", fail=True)
+        self.cmd(APP, "demo", "--extend-review", "final", "1", stdin="\n", fail=True)
         self.assertIn("Plan BLOCKED", self.cmd(APP, "demo", "--check-reviews", "final", fail=True))
 
     def test_extend_final_live_and_reset(self):
         reviews, rev = self.blocked_final(limit=3)
         self.attach(self.repo)
         self.archive_round("final", rev, 9, fail=True)
-        self.cmd(APP, "demo", "--extend-review", "final", "1", stdin=f"{rev[:12]} retry\n")
+        self.cmd(APP, "demo", "--extend-review", "final", "1", stdin="\n")
         report = self.cmd(APP, "demo", "-l")
         self.assertIn("Plan APPROVED ceiling 3", report)
         self.assertIn("Final BLOCKED ceiling 4", report)
@@ -874,10 +1088,11 @@ time.sleep(45)
         self.archive_round("final", rev, 11, fail=True)
         (self.repo / "fix").write_text("fixed")
         new = self.check_stage("final")
-        self.cmd(APP, "demo", "--extend-review", "final", "2", stdin=f"{new[:12]} verify fix\n")
+        out = self.cmd(APP, "demo", "--extend-review", "final", "2", stdin="\n")
+        self.assertIn("4 → 6 rounds", out)
         self.archive_round("final", new, 11)
         self.assertIn("Final APPROVED", self.cmd(APP, "demo", "--check-reviews", "final"))
-        self.cmd(APP, "demo", "--accept-final", stdin=f"{new[:12]} unnecessary\n", fail=True)
+        self.cmd(APP, "demo", "--accept-final", stdin="\n", fail=True)
         self.record_review("plan", self.check_stage("plan", passed=True), 13)
         report = self.cmd(APP, "demo", "--check-reviews", "final", fail=True)
         self.assertIn("final: 0/1", report)
@@ -890,22 +1105,23 @@ time.sleep(45)
         for args in (("--accept-final",), ("--extend-review", "final", "1"),
                      ("--accept-final", "--accept-plan"), ("--extend-review", "final", "0"),
                      ("--extend-review", "other", "1"), ("--accept-final", "-f", "2")):
-            self.cmd(APP, "demo", *args, stdin=f"{rev[:12]} early\n", fail=True)
+            self.cmd(APP, "demo", *args, stdin="\n", fail=True)
         self.archive_round("final", rev, 7, lead="CHANGES")
         self.archive_round("final", rev, 9, fail=True)
         for text in ("", "yes\n", f"{rev[:12]}\n", "wrongprefix issue\n"):
             self.cmd(APP, "demo", "--accept-final", stdin=text, fail=True)
+            self.cmd(APP, "demo", "--extend-review", "final", "2", stdin=text, fail=True)
         self.assertFalse((reviews / "decisions.jsonl").exists())
-        self.cmd(APP, "demo", "--extend-review", "final", "2", stdin=f"{rev[:12]} issues\n")
-        self.cmd(APP, "demo", "--extend-review", "final", "2", stdin=f"{rev[:12]} twice\n", fail=True)
-        self.cmd(APP, "demo", "--accept-final", stdin=f"{rev[:12]} risk\n")
+        self.cmd(APP, "demo", "--extend-review", "final", "2", stdin="\n")
+        self.cmd(APP, "demo", "--extend-review", "final", "2", stdin="\n", fail=True)
+        self.cmd(APP, "demo", "--accept-final", stdin="\n")
         self.check_stage("final", passed=True)
         self.archive_round("final", rev, 9, codex="CHANGES")
         self.check_stage("final")
 
     def test_final_with_legacy_plan_acceptance(self):
         _, reviews, plan = self.blocked_plan()
-        self.cmd(APP, "demo", "--accept-plan", stdin=f"{plan[:12]} plan issue\n")
+        self.cmd(APP, "demo", "--accept-plan", stdin="\n")
         log = reviews / "decisions.jsonl"
         item = json.loads(log.read_text())
         del item["stage"]  # HCO originally recorded plan decisions without a stage
@@ -913,14 +1129,17 @@ time.sleep(45)
         rev = self.check_stage("final")
         for event in (7, 9, 11):
             self.archive_round("final", rev, event, codex="CHANGES")
-        self.cmd(APP, "demo", "--accept-final", stdin=f"{rev[:12]} implementation issue\n")
+        self.cmd(APP, "demo", "--accept-final", stdin="\n")
         report = self.cmd(APP, "demo", "--check-reviews", "final")
         self.assertIn("Plan USER_ACCEPTED", report)
         self.assertIn("Final USER_ACCEPTED", report)
         self.assertIn("3/2 required rounds", report)
         (reviews.parent / "PLAN.md").write_text("New plan")
         new = self.check_stage("plan")
-        self.cmd(APP, "demo", "--accept-plan", stdin=f"{new[:12]} updated scope\n")
+        self.cmd(APP, "demo", "--accept-plan", stdin="\n")
+        latest = json.loads((reviews / "decisions.jsonl").read_text().splitlines()[-1])
+        self.assertIn("R3-03 check load", latest["findings"])
+        self.assertNotIn("Added regression coverage", latest["findings"])
         self.assertIn("final: 0/2", self.cmd(APP, "demo", "--check-reviews", "final", fail=True))
 
     def test_final_confirmation_race(self):
@@ -929,9 +1148,9 @@ time.sleep(45)
                       stdin=sp.PIPE, stdout=sp.PIPE, stderr=sp.PIPE) as process:
             try:
                 self.assertTrue(select.select([process.stdout], [], [], 5)[0])
-                self.assertIn(rev, process.stdout.readline())
+                self.assertIn(rev[:12], process.stdout.readline())
                 (self.repo / "updated").write_text("Changed while confirming")
-                _, error = process.communicate(f"{rev[:12]} risk\n", timeout=5)
+                _, error = process.communicate("\n", timeout=5)
                 self.assertNotEqual(process.returncode, 0)
                 self.assertIn("changed since review", error)
                 self.assertFalse((reviews / "decisions.jsonl").exists())
@@ -944,17 +1163,17 @@ time.sleep(45)
         self.cmd(APP, "demo", "--init", "-f", "4")
         report = self.cmd(APP, "demo", "--check-reviews", "final", fail=True)
         self.assertIn("Final ceiling: 4", report)
-        self.cmd(APP, "demo", "--accept-final", stdin=f"{rev[:12]} premature\n", fail=True)
+        self.cmd(APP, "demo", "--accept-final", stdin="\n", fail=True)
         self.archive_round("final", rev, 9, codex="CHANGES")
-        self.cmd(APP, "demo", "--extend-review", "final", "1", stdin=f"{rev[:12]} investigate\n")
+        self.cmd(APP, "demo", "--extend-review", "final", "1", stdin="\n")
         self.archive_round("final", rev, 11, lead="CHANGES")
-        self.cmd(APP, "demo", "--accept-final", stdin=f"{rev[:12]} risk\n")
+        self.cmd(APP, "demo", "--accept-final", stdin="\n")
         self.check_stage("final", passed=True)
         self.assertEqual(json.loads((reviews / "required.json").read_text()), {"plan": 1, "final": 4})
 
     def test_final_decision_invalid_record(self):
         reviews, rev = self.blocked_final()
-        self.cmd(APP, "demo", "--accept-final", stdin=f"{rev[:12]} known risk\n")
+        self.cmd(APP, "demo", "--accept-final", stdin="\n")
         log = reviews / "decisions.jsonl"
         decision = json.loads(log.read_text())
         for field, value in (("stage", "typo"), ("revision", "0" * 64), ("reply", 100)):
@@ -1170,6 +1389,70 @@ with open(os.environ"""))
             print(json.dumps(dict(type="assistant", sessionId="lead", timestamp=stamp.isoformat(),
                                   message=dict(usage=dict(input_tokens=pct)))), file=file)
         self.wait_context(lambda: self.agent_state().get("last") == stamp.timestamp())
+
+    def test_profile_live_settings(self):
+        tree, = self.prepare_workers(1)
+        self.cmd(APP, "--install", self.repo)
+        profile = self.local / "small.toml"
+        profile.write_text('version=1\ncoordination="legacy"\nmax_workers=0\n'
+                           '[context]\nmode="observe"\nprepare_threshold=56\ninterval=1\n')
+        profile.chmod(0o600)
+        sub = self.repo / "sub"
+        sub.mkdir()
+        session, _ = self.attach(sub, "--config", "small.toml")
+        self.path = self.local / "demo/context"
+        self.wait_context(lambda: self.context_state().get("config", {}).get("threshold") == 56)
+        self.assertIn("Coordination: legacy", self.cmd(APP, "demo", "-l"))
+        self.cmd(APP, "demo", "--worker", "a", tree, fail=True)
+        self.assertEqual(len(self.team_calls(3)), 3)
+        profile.write_text('version=1\n[context]\nmode="off"\nprepare_threshold=43\n')
+        self.attach(self.repo, "--config", "small.toml", project="other")
+        self.assertIn("prepare at 43%", self.cmd(APP, "other", "-l"))
+        self.cmd(APP, "demo", "--prepare-threshold", "70")
+        self.wait_context(lambda: self.context_state()["config"]["threshold"] == 70)
+        self.assertIn("prepare at 43%", self.cmd(APP, "other", "-l"))
+        self.cmd(APP, "demo", "--init", "-j", "1")
+        self.cmd(APP, "demo", "--worker", "a", tree)
+        self.wait_for_worker(tree)
+        self.assertIn("Workers: 1/1", self.cmd(APP, "demo", "-l"))
+        self.cmd(APP, "demo", "--context", "off")
+        self.wait_context(self.monitor_free)
+        self.cmd(APP, "demo", "--context", "observe")
+        self.wait_context(lambda: not self.monitor_free())
+        self.assertIn("prepare at 70%, sample every 1s", self.cmd(APP, "demo", "-l"))
+        self.cmd("tmux", "kill-session", "-t", session)
+        self.wait_context(self.monitor_free)
+        self.attach(self.repo, "--context", "off")
+        status = self.cmd(APP, "demo", "-l")
+        self.assertIn("prepare at 70%, sample every 30s", status)
+        self.assertIn("Workers: 0/1", status)
+
+    def test_profile_confirmation_race(self):
+        self.start_tmux()
+        self.cmd(APP, "--install", self.repo)
+        path = self.local / "ask.toml"
+        path.write_text("version=1\nyolo=true\nmax_workers=1\n")
+        path.chmod(0o600)
+        master, slave = pty.openpty()
+        try:
+            with sp.Popen([APP, "demo", "--config", "ask.toml"], cwd=self.repo, env=self.env,
+                          stdin=slave, stdout=sp.PIPE, stderr=sp.STDOUT) as child:
+                try:
+                    self.assertTrue(select.select([child.stdout], [], [], 4)[0])
+                    self.assertIn(b"defaults to YOLO", child.stdout.readline())
+                    path.write_text("version=1\nyolo=true\nmax_workers=2\n")
+                    os.write(master, b"\n\n")
+                    log = child.communicate(timeout=5)[0]
+                    self.assertNotEqual(child.returncode, 0)
+                    self.assertIn(b"settings changed", log)
+                finally:
+                    if child.poll() is None:
+                        child.kill()
+        finally:
+            os.close(master)
+            os.close(slave)
+        self.assertFalse((self.local / "demo").exists())
+        self.assertFalse((self.base / "calls").exists())
 
     def test_context_default_launch(self):
         self.start_tmux()
