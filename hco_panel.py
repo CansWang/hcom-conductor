@@ -589,7 +589,7 @@ def summary(state):
     if not state:
         return "No active panel round"
     roles = state["seats"].keys()
-    waiting = "lead to archive" if state.get("sent") else "chair to deliver"
+    waiting = "delivery receipt or lead archive" if state.get("sent") else "chair to deliver"
     for key, desc in (
         ("drafts", "drafts"),
         ("tasks", "test assignments"),
@@ -633,24 +633,48 @@ def continuing(state, role, entry):
             or entry.get("panel_request") == state["request"])
 
 
-def wake(folder, session, team, agents):
+def notice_token(state, role, step, entry=None):
+    return inbox.fingerprint((state["request"], role, step, state["stage"], state["revision"],
+                              state.get("report"), state["waits"].get(role),
+                              (entry or {}).get("request") if (entry or {}).get("phase") in inbox.DRAINING else None,
+                              (entry or {}).get("restored")))
+
+
+def wake(folder, session, team, agents, *, automatic=False):
     with inbox.gate(folder, team) as holds, inbox.database(folder) as db:
         state = current(db)
         if not state or state["team"] != team or inbox.get(db, "gap"):
             return
-        notices = {}
-        for role, key in list(state["notify"].items()):
-            if key in holds or role not in agents or agents[role][0] != key:
-                continue
-            notices[role] = agents[role][1]["name"]
-            del state["notify"][role]
-        if notices:
-            inbox.put(db, ACTIVE, json.dumps(state))
+        steps = obligations(state)
+        entries = ctx.read(folder / "context/state.json").get("agents", {})
+        notices = {role: (key, notice_token(state, role, steps[role], entries.get(key)))
+                   for role, key in state["notify"].items()
+                   if role in steps and role not in state["waits"] and key not in holds}
     env = {k: v for k, v in os.environ.items() if not k.startswith("HCOM_")}
     env["HCOM_DIR"] = str(folder / "bus")
-    for role, name in notices.items():
+    for role, (key, task) in notices.items():
+        if agents.get(role, (None,))[0] != key or phases.paused(folder):
+            continue
+        name = agents[role][1]["name"]
+        with inbox.gate(folder, team) as holds, inbox.database(folder) as db:
+            latest = current(db)
+            step = obligations(latest).get(role) if latest else None
+            if (not step or latest["team"] != team or latest["notify"].get(role) != key
+                    or key in holds or inbox.get(db, "gap")
+                    or notice_token(latest, role, step, entries.get(key)) != task):
+                continue
+            token = inbox.notice_key(db, team, key, task)
+            if automatic and inbox.notice_state(db, token):
+                continue  # Subsequent attempts need the watchdog's safety checks.
+            attempt = inbox.reserve_notice(db, token, ctx.settings(folder / "context", team))
+            if not attempt:
+                continue
+        outcome = "delivery uncertain"
         try:
             require(ctx.session_key(folder, session) == team, "Team changed")
+            require(inbox.roster(session, starting=True).get(role, (None,))[0] == key, "Seat changed")
+            require(ctx.run("git", "-C", folder.parent.parent, "rev-parse", "HEAD") == state["base"]
+                    and (state["stage"] != "plan" or ctx.plan_id(folder) == state["revision"]), "Revision changed")
             sp.run(
                 [
                     "hcom",
@@ -669,11 +693,18 @@ def wake(folder, session, team, agents):
                 check=True,
                 stdout=sp.DEVNULL,
             )
+            outcome = "reminder sent"
         except ctx.ERRORS:
-            print(
-                f"Saved. Wake-up uncertain for {role}. Check status and use --panel-action wake.",
-                file=sys.stderr,
-            )
+            print(f"Saved. Wake-up uncertain for {role}. Check --diagnose.", file=sys.stderr)
+        with inbox.database(folder) as db:
+            if not inbox.finish_notice(db, token, attempt, outcome) or outcome != "reminder sent":
+                continue
+            latest = current(db)
+            step = obligations(latest).get(role) if latest else None
+            if (step and latest["team"] == team and latest["notify"].get(role) == key
+                    and notice_token(latest, role, step, entries.get(key)) == task):
+                del latest["notify"][role]
+                inbox.put(db, ACTIVE, json.dumps(latest))
 
 
 def command(folder, session, action, revision, history, can_open=None):
@@ -790,7 +821,18 @@ def command(folder, session, action, revision, history, can_open=None):
                         "Finish context recovery before starting a new panel obligation")
             targets = step(state, actor, action, data)
             state["notify"].pop(actor, None)
-        state["notify"].update({r: state["owners"][r] for r in targets})
+        due = obligations(state)
+        state["notify"] = {r: state["owners"][r] for r in (targets | state["notify"].keys())
+                           if r in due and r not in state["waits"]}
+        if action == "deliver":
+            # Sealing and storing the chair's original are a single SQLite transaction.
+            # A crash before publish/dispatch leaves a recoverable, queued delivery.
+            if state.get("sent") and current(db).get("sent") and not db.execute(
+                    "SELECT 1 FROM deliveries WHERE id=? AND recipient='lead'", (f"panel-{state['request']}",)
+            ).fetchone():
+                raise ValueError("Previously sealed verdict has no envelope. Reconcile receipts before proceeding.")
+            inbox.submit(db, envelope(state), inbox.short_name(agents[actor][1]["name"]),
+                         agents[actor][0], {"lead": agents["lead"][0]})
         inbox.put(db, ACTIVE, json.dumps(state))
         print(summary(state))
     if action == "deliver":

@@ -548,6 +548,7 @@ def agent_action(folder, session, action):
             entry.update(phase="ready", until=now + READY_TTL)
             mark(state, entry, "checkpoint saved; waiting for turn end", now)
         elif action == "recovered":
+            entry["restored"] = entry.get("recovery")
             clear_request(entry)
             mark(state, entry, "recovery acknowledged", now)
         elif entry.get("phase") in ("ready", "idle"):
@@ -751,6 +752,14 @@ def watch_snapshot(folder, team, agents, managed, state, policy):
             task["protected"] = "agent not idle"
         elif agent.get("unread_count") or agent.get("held_count"):
             task["protected"] = "messages already waiting"
+    if managed and tasks:
+        with hco_inbox.database(folder, readonly=True) as db:
+            for task in tasks.values():
+                token = hco_inbox.notice_key(db, team, task["key"], task["token"])
+                task["notice"] = token
+                notice = hco_inbox.notice_state(db, token)
+                if notice:
+                    task["attempt"] = dict(notice)
     return tasks, issues
 
 
@@ -806,6 +815,9 @@ def watchdog(folder, session, team, agents, *, managed, mode="automatic"):
                 row = dict(key=task["key"], token=task["token"], since=now, attempts=0)
             report["rows"][role] = row
             row["label"] = task["label"]
+            if task.get("attempt"):
+                saved = task["attempt"]
+                row.update(last=saved["stamp"], attempts=saved["attempts"], delivery=saved["outcome"])
             if task.get("protected"):
                 row["status"] = task["protected"]
                 if task["protected"] == "messages already waiting":
@@ -853,6 +865,12 @@ def watchdog(folder, session, team, agents, *, managed, mode="automatic"):
             if not eligible:
                 row["status"] = "waiting for verified session, revision and empty prompt"
             else:
+                if managed:
+                    import hco_inbox
+                    with hco_inbox.database(folder) as db:
+                        attempt = hco_inbox.reserve_notice(db, task["notice"], policy)
+                        if not attempt:
+                            continue
                 row.update(last=time.time(), attempts=row["attempts"] + 1, status="reminder reserved")
                 if task["command"] == "--context-agent show":
                     state["agents"][task["key"]].pop("needs_notice", None)
@@ -877,6 +895,9 @@ def watchdog(folder, session, team, agents, *, managed, mode="automatic"):
             delivery = "reminder sent"
         except ERRORS:
             delivery = "delivery uncertain"
+        if managed:
+            with hco_inbox.database(folder) as db:
+                hco_inbox.finish_notice(db, task["notice"], attempt, delivery)
         with locked(path):
             state = read(path / "state.json")
             saved = state.get("watchdog", {}).get("rows", {}).get(role)

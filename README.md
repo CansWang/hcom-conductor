@@ -434,7 +434,11 @@ max_reminders = 3
 - Check `-l` or `--diagnose` for **ATTENTION** after the alert interval, an exhausted budget or a circular panel wait. Inspect `--panel-action status` and `--inbox list` before acting. A reminder is not proof of progress.
 - The watchdog uses managed panel and inbox records. Legacy teams get checkpoint recovery only. Existing monitor processes continue running their loaded code. The new launcher can diagnose and request a one-time recovery on an existing team. A fresh monitor picks up automatic checks.
 
-**Planned improvements.** The [coordination reliability plan](docs/coordination-reliability-plan.md) covers missed notifications, legitimate waits, monitor replacement, review safeguards and failure drills. It distinguishes current recovery behavior from proposed changes.
+**Interrupted handoffs.** New managed features record notice attempts in the private inbox database. For an older feature, select `--coordination managed` on a fresh start to enable the shared retry budget. Panel wakes, inbox reminders and watchdog checks for the same obligation share the interval and limit. A restored reviewer can receive a fresh reminder after acknowledging recovery. A successful wake only means the send command succeeded. A matching submission or receipt is still required.
+
+HCO saves the sealed critique and the lead's inbox entry together. If publication was interrupted, the original chair can inspect `--inbox show panel-REQUEST` and use `--inbox retry panel-REQUEST` for a verified queued delivery. Replace REQUEST with the original request number. HCO restores a missing critique and refuses conflicting contents. For uncertain delivery, check the original HCOM event before any operator resolution. Never submit a second verdict to work around a missing receipt.
+
+See the [coordination reliability plan](docs/coordination-reliability-plan.md) for the staged rollout and remaining safeguards.
 
 ## Browse deferred proposals
 

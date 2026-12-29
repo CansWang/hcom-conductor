@@ -18,6 +18,9 @@ VERSION = "managed-v1"
 PANEL_VERSION = "managed-panel-v1"
 LIMIT = 1048576
 OPEN = "state NOT IN ('PROCESSED','CANCELLED','SUPERSEDED','FAILED')"
+NOTICES = """CREATE TABLE IF NOT EXISTS notices_v1 (
+    token TEXT PRIMARY KEY, attempt TEXT NOT NULL, attempts INTEGER NOT NULL,
+    stamp REAL NOT NULL, outcome TEXT NOT NULL)"""
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS messages (
@@ -73,6 +76,7 @@ def database(folder, *, create=False, readonly=False):
         db.execute("PRAGMA foreign_keys=ON")
         if create:
             db.executescript(SCHEMA)
+            db.execute(NOTICES)
         with db:
             db.execute("BEGIN" if readonly else "BEGIN IMMEDIATE")
             yield db
@@ -112,6 +116,8 @@ def configure(folder, requested, new=False):
                 raise ValueError("Reconcile outstanding inbox work before switching to legacy")
             if mode == VERSION and old == "legacy":
                 import_events(folder, db, {}, historical=True)
+            if mode == VERSION:
+                db.execute(NOTICES)
             put(db, "mode", mode)
     return mode == VERSION
 
@@ -214,6 +220,48 @@ def fingerprint(value):
     return hashlib.sha256(repr(value).encode()).hexdigest()
 
 
+def notice_key(db, team, key, token):
+    return fingerprint((team, get(db, "generation"), key, token))
+
+
+def notice_state(db, token):
+    if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='notices_v1'").fetchone():
+        return db.execute("SELECT * FROM notices_v1 WHERE token=?", (token,)).fetchone()
+    return None
+
+
+def reserve_notice(db, token, policy):
+    """Serialize advisory sends across monitor, panel and operator. Commit before sending."""
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='notices_v1'").fetchone():
+        return "legacy"  # No live schema changes on older teams.
+    now = time.time()
+    previous = notice_state(db, token)
+    attempts = 0
+    if previous:
+        attempts = previous["attempts"]
+        delay = policy.get("reminder_seconds", context.WATCH["reminder_seconds"])
+        if previous["outcome"] == "reserved":
+            delay = max(delay, 10)  # Longer than the send timeout.
+        if attempts >= policy.get("max_reminders", context.WATCH["max_reminders"]) or now - previous["stamp"] < delay:
+            return None
+    attempt = secrets.token_hex(12)
+    db.execute("INSERT OR REPLACE INTO notices_v1 VALUES (?,?,?,?,?)",
+               (token, attempt, attempts + 1, now, "reserved"))
+    return attempt
+
+
+def finish_notice(db, token, attempt, outcome):
+    if attempt == "legacy":
+        return True
+    return bool(db.execute("UPDATE notices_v1 SET outcome=? WHERE token=? AND attempt=? AND outcome='reserved'",
+                           (outcome, token, attempt)).rowcount)
+
+
+def message_token(row):
+    # The transport handoff from queued to reminded is not agent progress.
+    return fingerprint((row["id"], row["recipient"], row["state"], row["event"]))
+
+
 def submit(db, data, sender, key, owners):
     mid = data.get("id")
     if not isinstance(mid, str) or mid == "history" or mid.startswith("event-") or not re.fullmatch(r"[a-zA-Z0-9_][\w-]{0,47}", mid, re.ASCII):
@@ -239,7 +287,7 @@ def submit(db, data, sender, key, owners):
 
 def held(folder, team):
     path = folder / "context"
-    if not path.exists() or context.settings(path)["mode"] not in ("assist", "auto"):
+    if not path.exists() or context.settings(path, team)["mode"] not in ("assist", "auto"):
         return {}
     state = context.read(path / "state.json")
     if state.get("team") != team:
@@ -476,6 +524,14 @@ def dispatch(folder, session, team, agents, role, mid, revision):
                 db.execute("UPDATE deliveries SET transport='blocked', reason=? WHERE id=? AND recipient=?",
                            (str(error), mid, target))
                 continue
+            if body.get("kind") == "review" and body.get("reply_to") and get(db, "panel/enabled") == "yes":
+                import hco_panel as panel
+                attempt = panel.current(db)
+                if not attempt or not attempt.get("sent") or body != panel.envelope(attempt):
+                    raise ValueError("Panel reply is no longer current")
+                panel.check_target(attempt, agents, team, revision,
+                                   context.run("git", "-C", folder.parent.parent, "rev-parse", "HEAD"))
+                panel.publish(folder, attempt)
             args = ["hcom", "send", "@" + peer["name"], "--json", "--stdin",
                     "--thread", "hco-" + mid, "--intent", "request"]
             if body.get("reply_to"):
@@ -529,6 +585,11 @@ def watch_targets(db, team, agents, entries, policy):
             return {}, ["Panel identities changed or missing. Inspect --panel-action status."]
         request = attempt["request"]
         waits = attempt["waits"]
+        if attempt.get("sent"):
+            delivery = db.execute("SELECT state FROM deliveries WHERE id=? AND recipient='lead'",
+                                  (f"panel-{request}",)).fetchone()
+            if not delivery or delivery["state"] in ("FAILED", "CANCELLED", "SUPERSEDED", "PROCESSED"):
+                issues.append(f"Panel #{request} sealed without an open delivery. Verify receipt and archive.")
         for role, wait in waits.items():
             path = [role]
             while path[-1] in waits:
@@ -554,13 +615,17 @@ def watch_targets(db, team, agents, entries, policy):
                 label += " during preparation"
             # A changed report needs a new confirmation. Another seat confirming
             # the same report does not restart this seat's timer.
-            token = fingerprint((request, step, attempt["revision"], attempt.get("report"), waits.get(role)))
+            token = panel.notice_token(attempt, role, step, entry)
             targets[role] = dict(token=token, label=label, command=None if blocked else "--panel-action status",
                                  delay=0 if held and role in attempt["notify"] else policy["reminder_seconds"],
                                  base=attempt["base"], stage=attempt["stage"], revision=attempt["revision"])
     for row in db.execute("SELECT *" + JOIN + "WHERE " + OPEN + " ORDER BY seq"):
         role = row["recipient"]
         if agents.get(role, (None,))[0] != row["owner"] or not row["owner"]:
+            issues.append(f"{row['id']} for {role}: verify missing or changed owner before transfer")
+            continue
+        if row["transport"] in ("sending", "uncertain", "blocked"):
+            issues.append(f"{row['id']} for {role}: {row['transport']}. Reconcile the HCOM event before retry.")
             continue
         body = json.loads(row["body"])
         if row["transport"] not in ("routed", "reminded", "queued") or dependencies_pending(db, body):
@@ -585,7 +650,7 @@ def watch_targets(db, team, agents, entries, policy):
             if source_hold in DRAINING and not continuation(db, row, body):
                 continue
             command = "--inbox retry " + row["id"]
-        targets.setdefault(role, dict(token=fingerprint((row["id"], row["state"], row["transport"])),
+        targets.setdefault(role, dict(token=message_token(row),
                                       label=f"inbox {row['id']} ({row['state']})", command=command,
                                       delay=policy["reminder_seconds"], stage=body.get("stage"),
                                       revision=body.get("revision")))
@@ -622,19 +687,41 @@ def sweep(folder, session, team, agents):
             if not agent or paused_for(db, row, body, holds.get(key)):
                 continue
             cmd = "retry " + mid if review else "list"
-            notices.append((agent["name"], cmd))
-            db.execute("UPDATE deliveries SET transport='reminded' WHERE id=? AND recipient=?",
-                       (mid, row["recipient"]))
+            notices.append((agent["name"], cmd, key, row["recipient"], mid, message_token(row)))
     if panel_active:
         import hco_panel
-        hco_panel.wake(folder, session, team, agents)
-    for name, cmd in set(notices):
+        hco_panel.wake(folder, session, team, agents, automatic=True)
+    for name, cmd, key, recipient, mid, task in notices:
         if phases.paused(folder) or context.session_key(folder, session) != team:
             return
-        action = "--inbox " + cmd
-        context.run("hcom", "send", "--from", "hco-inbox", "@" + name, "--intent", "request",
-                    "--", f"Pending coordination. Run hco {folder.name} {action} at the next safe boundary. "
-                    "Check existing authorization and evidence before acting.")
+        with gate(folder, team) as holds, database(folder) as db:
+            row = db.execute("SELECT *" + JOIN + "WHERE id=? AND recipient=?", (mid, recipient)).fetchone()
+            if (not row or row["transport"] != "queued" or message_token(row) != task or get(db, "gap")
+                    or row["owner"] != agents.get(recipient, (None,))[0]):
+                continue
+            body = json.loads(row["body"])
+            if (dependencies_pending(db, body) or paused_for(db, row, body, holds.get(key))
+                    or paused_for(db, row, body, holds.get(row["owner"]))):
+                continue
+            token = notice_key(db, team, key, task)
+            if notice_state(db, token):
+                continue  # Further attempts go through the watchdog, including its safety checks.
+            attempt = reserve_notice(db, token, context.settings(folder / "context", team))
+            if not attempt:
+                continue
+        outcome = "delivery uncertain"
+        try:
+            context.run("hcom", "send", "--from", "hco-inbox", "@" + name, "--intent", "request",
+                        "--", f"Pending coordination. Run hco {folder.name} --inbox {cmd} at the next safe boundary. "
+                        "Check existing authorization and evidence before acting.")
+            outcome = "reminder sent"
+        except context.ERRORS:
+            pass
+        with database(folder) as db:
+            if finish_notice(db, token, attempt, outcome) and outcome == "reminder sent":
+                db.execute("""UPDATE deliveries SET transport='reminded' WHERE id=? AND recipient=?
+                              AND owner=? AND state='SAVED' AND transport='queued'""",
+                           (mid, recipient, row["owner"]))
     context.watchdog(folder, session, team, agents, managed=True)
 
 

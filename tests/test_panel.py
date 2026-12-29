@@ -27,6 +27,8 @@ elif args[:1] == ["term"]:
     print(json.dumps(dict(ready=True, prompt_empty=True, input_text="")))
 elif args[:1] == ["send"]:
     if "--from" in args:
+        if (home/"fail-notice").exists():
+            sys.exit(2)
         with (home/"notice").open("a") as f:
             print(args[args.index("--from")+2], file=f)
         sys.exit()
@@ -507,6 +509,21 @@ sys.stdout.write("200")
                 new = sha()
                 for role in roles:
                     self.act(role, "confirm", sha256=new)
+                if stage == "plan":
+                    # Fail after sealing but before HCOM dispatch, then recover via retry.
+                    report = self.folder / f"reviews/panel/plan/{self.event}/CRITIQUE.md"
+                    report.parent.mkdir(parents=True)
+                    report.write_text("conflicting file")
+                    self.act(chair, "deliver", fail=True)
+                    with panel.inbox.database(self.folder, readonly=True) as db:
+                        self.assertTrue(panel.current(db)["sent"])
+                        saved = panel.inbox.details(db, f"panel-{self.event}")
+                        self.assertEqual(saved["deliveries"][0]["transport"], "queued")
+                        self.assertEqual(saved["original"]["reply_to"], self.event)
+                    self.assertEqual(report.read_text(), "conflicting file")
+                    report.unlink()
+                    self.cmd(APP, "demo", "--inbox", "retry", f"panel-{self.event}")
+                    self.assertEqual(panel.digest(report.read_text()), new)
                 self.act(chair, "deliver")
                 self.act(chair, "deliver")
                 self.cmd(APP, "demo", "--inbox", "complete", stage, stdin='{"result":"verdict delivered"}')
@@ -549,6 +566,32 @@ sys.stdout.write("200")
         import runpy
 
         return runpy.run_path(str(APP))["review_revision"](self.folder, stage)
+
+    def test_failed_wake_keeps_pending_seats(self):
+        self.prepare()
+        self.launch("--no-yolo")
+        self.env.update(HCOM_DIR=str(self.folder / "bus"), HCOM_PROCESS_ID="lead")
+        with sqlite3.connect(self.folder / "bus/hcom.db") as db:
+            db.execute("CREATE TABLE events(id INTEGER PRIMARY KEY, type TEXT, data TEXT)")
+            db.execute("INSERT INTO events(type,data) VALUES('life','{}')")
+        request = dict(id="start", to=["review"], kind="review", text="Check",
+                       stage="plan", base=self.cmd("git", "rev-parse", "HEAD").strip())
+        self.event = json.loads(self.cmd(APP, "demo", "--inbox", "send",
+                                        stdin=json.dumps(request)))["routes"][0]["event"]
+        fault = self.base / "fail-notice"
+        fault.touch()
+        self.act("review", "open")
+        fault.unlink()
+        self.act("review", "wake")
+        self.assertFalse((self.base / "notice").exists())
+        with panel.inbox.database(self.folder) as db:
+            self.assertEqual(set(panel.current(db)["notify"]), {"review-claude", "review-codex"})
+            db.execute("UPDATE notices_v1 SET stamp=0")
+        self.act("review-codex", "draft", text="Already done")
+        self.act("review", "wake")
+        self.assertEqual((self.base / "notice").read_text().splitlines(), ["@rclaude-rclaude"])
+        with panel.inbox.database(self.folder, readonly=True) as db:
+            self.assertEqual(panel.current(db)["notify"], {})
 
     def test_registration_and_stale_revision(self):
         self.prepare()

@@ -1,6 +1,6 @@
 # HCO coordination reliability plan
 
-**TL;DR** Save every handoff before attempting delivery. Show who owes the next step, protect active work and recover only the unfinished step. Start with the two places where a crash can leave a review stuck. All changes and checks below are proposed.
+**TL;DR** Save every handoff before attempting delivery. Show who owes the next step, protect active work and recover only the unfinished step. Start with the two places where a crash can leave a review stuck. Stage 1 is implemented on the reliability branch. Remaining stages are proposed.
 
 HCO is the conductor. HCOM carries messages between agents. A wake notice asks an agent to inspect saved work. A receipt links a message to a recorded HCOM event. Neither proves that the work is finished.
 
@@ -29,7 +29,7 @@ This observation supports the recovery approach. It does not establish why every
 
 **TL;DR** Ship this first. A crash may delay a notice. It must never erase the obligation or authorize repeating a task.
 
-Two gaps in [panel handling](../hco_panel.py) need separate fixes. `wake()` removes pending recipients before sending. `step("deliver")` marks a report sent before `command()` publishes it and submits the lead's inbox entry. Meanwhile `obligations()` treats a sent report as finished.
+Previously, [panel handling](../hco_panel.py) removed pending recipients before sending and marked a report sent before creating the lead's inbox entry. The panel now retains pending notices through delivery failures and stores the sealed verdict with its envelope. The historical `sent` field indicates sealing. Verify delivery separately through the inbox receipt. For older sealed reports with no envelope, require operator reconciliation.
 
 ```text
 Saved obligation ──► reserved attempt ──► matching receipt ──► action recorded

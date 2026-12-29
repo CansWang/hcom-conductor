@@ -352,6 +352,51 @@ class Inbox(unittest.TestCase):
             result = ctx.watchdog(self.folder, "session", "team", self.agents, managed=True, mode=mode)
         return result, sent
 
+    def test_notice_reservation_survives_crash(self):
+        def reserve(_=None):
+            with box.database(self.folder) as db:
+                return box.reserve_notice(db, "ticket", dict(max_reminders=2, reminder_seconds=2))
+        with patch.object(box.time, "time", return_value=100), ThreadPoolExecutor(max_workers=2) as pool:
+            attempts = list(pool.map(reserve, range(2)))
+        self.assertEqual(attempts.count(None), 1)
+        first = next(x for x in attempts if x)
+        with patch.object(box.time, "time", return_value=103):
+            self.assertIsNone(reserve())
+        with patch.object(box.time, "time", return_value=111):
+            second = reserve()
+        self.assertTrue(second)
+        with box.database(self.folder) as db:
+            self.assertFalse(box.finish_notice(db, "ticket", first, "late"))
+            self.assertTrue(box.finish_notice(db, "ticket", second, "delivery uncertain"))
+        with patch.object(box.time, "time", return_value=900):
+            self.assertIsNone(reserve())
+
+    def test_uncertain_notice_rechecks_owner_and_budget(self):
+        self.hold("lead")
+        self.run_action("work-A", "send", id="held", to=["lead"], text="never resend this")
+        self.hold()
+        self.agents["lead"][1]["status"] = "listening"
+        real = ctx.run
+        sends = []
+        def send(*args, **kwargs):
+            if args[:2] == ("hcom", "send"):
+                sends.append(args)
+                raise OSError("missing receipt")
+            if args[:2] == ("hcom", "term"):
+                return json.dumps(dict(ready=True, prompt_empty=True, input_text=""))
+            return real(*args, **kwargs)
+        with patch.object(ctx, "run", side_effect=send), patch.object(box.time, "time", return_value=10):
+            for _ in range(2):
+                box.sweep(self.folder, "session", "team", self.agents)
+        self.assertEqual(len(sends), 1)
+        self.assertNotIn("never resend", sends[0][-1])
+        self.assertFalse(self.watch(11, "recover")[1])
+        self.assertFalse(self.watch(190, "recover")[1])  # Real file differs from fixture revision.
+        with patch.object(ctx, "plan_id", return_value="rev"):
+            self.assertEqual(len(self.watch(191, "recover")[1]), 1)
+        self.run_action("lead", "claim", "held")
+        self.assertFalse(self.watch(400, "recover")[1])
+
     def test_idle_empty_recovery_budget(self):
         self.hold(phase="recover", recovery="R")
         self.agents["lead"][1].update(status="listening", unread_count=0)
