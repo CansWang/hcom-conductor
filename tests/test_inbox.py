@@ -204,10 +204,17 @@ class Inbox(unittest.TestCase):
         self.agents["lead"][1]["status"] = "listening"
         real = ctx.run
         with patch.object(ctx, "run") as run:
-            run.side_effect = lambda *a, **kw: "sent" if a[0] == "hcom" else real(*a, **kw)
+            def hcom(*args, **kw):
+                if args[:2] == ("hcom", "term"):
+                    return json.dumps(dict(ready=True, prompt_empty=True, input_text=""))
+                if args[:2] == ("hcom", "send"):
+                    return "sent"
+                self.assertNotEqual(args[0], "hcom")
+                return real(*args, **kw)
+            run.side_effect = hcom
             for _ in range(2):
                 box.sweep(self.folder, "session", "team", self.agents)
-            wakes = [call for call in run.call_args_list if call.args[0] == "hcom"]
+            wakes = [call for call in run.call_args_list if call.args[:2] == ("hcom", "send")]
             self.assertEqual(len(wakes), 1)
             self.assertIn("--context-agent show", wakes[0].args[-1])
         reply("B")
@@ -290,3 +297,127 @@ class Inbox(unittest.TestCase):
                         wraps=box.sp.check_output) as calls:
             box.sweep(self.folder, "session", "team", self.agents)
             self.assertFalse(any(c.args[0][0] == "hcom" for c in calls.call_args_list))
+
+    def test_verified_continuations_only(self):
+        self.hold("lead")
+        with box.database(self.folder) as db:
+            box.import_events(self.folder, db, self.agents)
+            box.submit(db, dict(id="ask", text="check", stage="plan", revision="rev", kind="review"),
+                       "bird", "lead1", {"review": "review1"})
+            db.execute("UPDATE deliveries SET event=370, transport='routed', state='PROCESSING'")
+        for mid, event in [("wrong", 369), ("reply", 370)]:
+            with box.database(self.folder) as db:
+                box.submit(db, dict(id=mid, text="review", reply_to=event, stage="plan", revision="rev",
+                                    kind="review"), "owl", "review1", {"lead": "lead1"})
+                db.execute("UPDATE deliveries SET event=400, transport='routed' WHERE id=?", (mid,))
+        self.assertEqual(self.run_action("lead", "list")["next_candidate"], "reply")
+        with self.assertRaisesRegex(ValueError, "paused"):
+            self.run_action("lead", "claim", "wrong")
+        self.hold(phase="recover", recovery="A")
+        with self.assertRaisesRegex(ValueError, "paused"):
+            self.run_action("lead", "claim", "reply")
+        self.hold("lead")
+        self.run_action("lead", "claim", "reply")
+        self.run_action("lead", "complete", "reply", result="archived")
+        self.assertIsNone(self.run_action("lead", "list")["next_candidate"])
+
+    def test_bound_worker_result_during_drain(self):
+        mid = box.assignment(self.folder, "session", "work-A", "tree", "rev", "Task")
+        box.bind_worker(self.folder, mid, "work-A")
+        self.run_action("work-A", "claim", mid)
+        self.hold("lead")
+        (self.folder / "reports").mkdir()
+        (self.folder / "reports/A.md").write_text("verified")
+        with patch.object(box, "dispatch", return_value=[]):
+            self.run_action("work-A", "send", id="unrelated", to=["lead"], text="later", kind="evidence")
+            self.run_action("work-A", "send", id="delivery", to=["lead"], text="report", include_report=True)
+        self.assertEqual(self.run_action("lead", "list")["next_candidate"], "delivery")
+        with self.assertRaisesRegex(ValueError, "paused"):
+            self.run_action("lead", "claim", "unrelated")
+        self.run_action("lead", "claim", "delivery")
+
+    def watch(self, now, mode="automatic", *, typed=False, uncertain=False):
+        real = ctx.run
+        sent = []
+        def run(*args, **kw):
+            if args[:2] == ("hcom", "term"):
+                return json.dumps(dict(ready=True, prompt_empty=not typed, input_text="draft" if typed else ""))
+            if args[:2] == ("hcom", "send"):
+                sent.append(args)
+                if uncertain:
+                    raise OSError("lost receipt")
+                return "sent"
+            return real(*args, **kw)
+        with patch.object(ctx.time, "time", return_value=now), patch.object(ctx, "run", side_effect=run):
+            result = ctx.watchdog(self.folder, "session", "team", self.agents, managed=True, mode=mode)
+        return result, sent
+
+    def test_idle_empty_recovery_budget(self):
+        self.hold(phase="recover", recovery="R")
+        self.agents["lead"][1].update(status="listening", unread_count=0)
+        path = self.folder / "context/state.json"
+        before = path.read_bytes()
+        self.assertFalse(self.watch(100, "diagnose")[1])
+        self.assertEqual(path.read_bytes(), before)
+        self.assertFalse(self.watch(100)[1])
+        self.assertFalse(self.watch(159)[1])
+        result, sent = self.watch(160, uncertain=True)
+        self.assertEqual(len(sent), 1)
+        self.assertIn("uncertain", result["rows"]["lead"]["status"])
+        self.assertFalse(self.watch(161, "recover")[1])
+        for t in (340, 520):
+            self.assertEqual(len(self.watch(t)[1]), 1)
+        result, sent = self.watch(720)
+        self.assertFalse(sent)
+        self.assertEqual(result["health"], "ATTENTION")
+        self.assertEqual(result["rows"]["lead"]["attempts"], 3)
+
+    def test_safety_fences(self):
+        self.hold(phase="recover", recovery="R")
+        lead = self.agents["lead"][1]
+        for status, unread in (("active", 0), ("listening", 1)):
+            lead.update(status=status, unread_count=unread)
+            self.assertFalse(self.watch(1, "recover")[1])
+        lead.update(status="listening", unread_count=0)
+        self.assertFalse(self.watch(2, "recover", typed=True)[1])
+        path = self.folder / "context/lead1.json"
+        for phase in ("running", "finished", "analyzed"):
+            ctx.write(path, dict(jobs=dict(test=phase)))
+            self.assertFalse(self.watch(3, "recover")[1])
+        ctx.write(path, dict(jobs=dict(test="recorded")))
+        with patch.object(ctx, "session_key", return_value="new"):
+            self.assertFalse(self.watch(4, "recover")[1])
+        with box.database(self.folder) as db:
+            box.put(db, "gap", "missing")
+        self.assertFalse(self.watch(5, "recover")[1])
+        with box.database(self.folder) as db:
+            db.execute("DELETE FROM meta WHERE key='gap'")
+        self.assertEqual(len(self.watch(6, "recover")[1]), 1)
+
+    def test_panel_cycle_and_timeout(self):
+        import hco_panel as panel
+        for _, agent in self.agents.values():
+            agent.update(status="listening", unread_count=0)
+        state = dict(team="team", request=370, owners={"review":"review1", "lead":"lead1"},
+                     seats={"review":"codex"}, drafts={}, tasks={}, revision="rev", base="base",
+                     stage="plan", notify={}, waits={"review":dict(owner="lead"), "lead":dict(owner="review")})
+        with box.database(self.folder) as db:
+            box.put(db, panel.ACTIVE, json.dumps(state))
+        result, sent = self.watch(1)
+        self.assertFalse(sent)
+        self.assertIn("Circular panel wait", result["issues"][0])
+        self.assertFalse(self.watch(700)[1])
+        self.assertEqual(self.watch(701)[0]["health"], "ATTENTION")
+
+    def test_new_assignment_only_prompts_checkpoint(self):
+        self.hold(phase="deferred", request="preparation")
+        self.agents["lead"][1].update(status="listening", unread_count=0)
+        self.run_action("work-A", "send", id="later", to=["lead"], text="new assignment")
+        self.assertFalse(self.watch(1)[1])
+        _, sent = self.watch(181)
+        self.assertEqual(len(sent), 1)
+        self.assertIn("--context-agent ready", sent[0][-1])
+        self.assertNotIn("--inbox", sent[0][-1])
+        self.assertIsNone(self.run_action("lead", "list")["next_candidate"])
+        with self.assertRaisesRegex(ValueError, "paused"):
+            self.run_action("lead", "claim", "later")

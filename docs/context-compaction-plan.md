@@ -36,7 +36,17 @@ sees high usage             starts a check --------------> running
 2. Defaults are a 30-second interval, two fresh observations at or above 65% for one preparation request, and an 85% warning. Change the percentage at startup or live with `--prepare-threshold 70`. No threshold overrides a safety check. Native compaction may still occur mid-task.
 3. Discover local agents through the feature's `HCOM_DIR` and `hcom list`. Match tool, role, launch identity, pane and session. Read each agent's `hcom list NAME usage`. Use the context fraction or current context tokens divided by a positive window. Never use cumulative tokens. Validate sample freshness against the source update. Two reads of the same old record count once. Unknown or inconsistent readings cannot trigger compaction.
 4. Send one addressed HCOM request with `--no-wake` on a separate thread. An active agent may see it during work, so it asks only for a future checkpoint. The monitor has no agent inbox. Use the feature-local `--context-agent` command for acknowledgments. Neither messages nor acknowledgments count as reviews.
-5. Keep a single pending request per pressure episode. DEFERRED records the reason. The agent volunteers READY later without further reminders. Readiness expires on detected new work or after 60 seconds. A timeout never counts as consent. Clear the episode after detected compaction or two fresh readings below the lower of 60% and 80% of the configured preparation threshold.
+5. Keep a single pending request per pressure episode. DEFERRED records the reason. The agent volunteers READY later without repeated preparation prompts. Existing handoffs can receive separate coordination reminders. Readiness expires on detected new work or after 60 seconds. A timeout never counts as consent. Clear the episode after detected compaction or two fresh readings below the lower of 60% and 80% of the configured preparation threshold.
+
+## Recovering a stalled review
+
+**TL;DR** A preparation hold can coexist with a review obligation. A completed compaction requires recovery first. See [commands and timing](../README.md#recover-stalled-handoffs).
+
+The monitor derives the next actionable seat from the saved drafts, allocations, results, challenges, report and confirmations. It uses the existing request, revision, role identity and report contents to distinguish a revised critique from another seat confirming the same one. Explicit waits remain visible. A circular wait requires operator attention.
+
+The context file holds each current obligation's reminder count and timestamp. The monitor rechecks the team and obligation and reserves an attempt before sending an addressed HCOM notification. A lost receipt consumes the attempt. No lock spans the send. Panel and inbox commands still verify authorization when the agent acts.
+
+The [round 370 regression](../tests/test_panel.py) uses stand-in clients on a private tmux server. One seat defers while another needs recovery. It checks that the chair can deliver a revised critique to a draining lead only after the correct confirmations. The [inbox tests](../tests/test_inbox.py) cover delayed recovery, uncertain delivery, bounded retries, stale ownership and verified continuations.
 
 ## When is work finished?
 

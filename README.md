@@ -251,6 +251,8 @@ A new feature can take coordination from the profile. Changing an existing featu
 | `hco demo --accept-final` | Accept the last reviewed implementation with open findings |
 | `hco demo --extend-review final 2` | Allow two extra rounds in the current final review |
 | `hco demo -P earlier` | [Brief the lead from an earlier feature](#bring-in-history-from-earlier-features) |
+| [`hco demo --diagnose`](#recover-stalled-handoffs) | Inspect outstanding handoffs and compaction recovery without sending anything |
+| `hco demo --recover` | Ask verified idle agents to check their current obligations |
 | `hco demo --phase-status` | Inspect [phase closure](#phase-closure) and outstanding work |
 | [`hco --backlog`](#browse-deferred-proposals) | Browse open proposals across this checkout and optionally prepare a linked feature |
 | `hco demo --proposals [P1]` | Read all deferred ideas or one proposal, even after shutdown |
@@ -389,10 +391,50 @@ two fresh high readings → one request → test running → defer
 
 1. Each lead, reviewer and worker has an independent counter. The default is 65% (whole numbers 1–100), sampled every 30 seconds (1–3600). Changing the threshold restarts the count and preserves outstanding requests. At 85% the status also shows a warning.
 2. Repeated readings of one record count once. Missing, inconsistent or stale data cannot trigger preparation. The monitor checks the latest 1 MiB of each local session transcript against HCOM usage. A reading expires after three intervals or 90 seconds, whichever is longer.
-3. Only an active agent gets a request. For example, a reviewer at 80% can finish a failing test, explain it and submit the verdict before declaring readiness. Jobs and analysis are reported by the agent. HCO cannot independently discover every detached process. Preparation requests never wake idle agents, send keystrokes or force compaction. Managed delivery and recovery notices can wake a recipient with work pending.
+3. Only an active agent gets a request. For example, a reviewer at 80% can finish a failing test, explain it and submit the verdict before declaring readiness. Jobs and analysis are reported by the agent. HCO cannot independently discover every detached process. Preparation requests never wake idle agents, send keystrokes or force compaction. The [watchdog](#recover-stalled-handoffs) can wake an idle agent for an unfinished handoff or a detected compaction, even with an empty inbox.
 4. A native compaction marker initiates [checkpoint recovery](templates/PROTOCOL.md#save-and-restore-context). Two fresh readings below 60% (or 80% of your threshold if lower) also rearm preparation. At the default 65%, both readings must be below 52%. A usage drop alone never proves compaction. Short-lived events can go unseen between samples.
 
 One background Python process per enabled feature survives detachment, uses no worker slot or extra tmux window and exits when its team stops. Reopen the feature to restart a stopped monitor. Private settings, bounded status history and per-session notes live under `.hcom-local/demo/context/`. Keep secrets out of notes. See the [design and safety limits](docs/context-compaction-plan.md).
+
+## Recover stalled handoffs
+
+**TL;DR** The existing background monitor checks for missed handoffs in `assist` and `auto`. It can remind idle agents to finish the current review or restore a checkpoint. It never types into a terminal, starts compaction, approves a report or restarts a team.
+
+```bash
+hco demo -l          # Check coordination health alongside context usage
+hco demo --diagnose  # Read live dependencies and reminder counts
+hco demo --recover   # Operator only. Request eligible reminders now
+```
+
+**Example** Two reviewers owe the chair a check of a revised critique. One deferred compaction. The other already compacted while idle.
+
+```text
+Revised critique
+  ├─ A deferred compaction → Check the revised critique ───────────┐
+  └─ B already compacted → Restore → Acknowledge → Check critique ─┤
+                                                                  ↓
+        Lead receives one critique ← Chair verifies all confirmations
+```
+
+Each seat must still check the current report and confirm its exact hash or challenge it. An old confirmation cannot approve the revision. A lead preparing to compact can receive a verified reply or a report tied to its existing worker assignment. New assignments wait. After compaction the agent must reconcile its checkpoint and acknowledge recovery before resuming.
+
+**Timing** Add these optional keys to the existing `[context]` section of your [launch profile](#launch-profiles). These are the defaults. Timers are checked on each monitor poll. Durations accept 1–86400 whole seconds and the reminder limit accepts 1–10.
+
+```toml
+[context]
+recovery_seconds = 60
+reminder_seconds = 180
+alert_seconds = 600
+max_reminders = 3
+```
+
+- A held notice for an existing panel step or a recovery with inbox work can prompt a check on the next poll. Empty-inbox recovery waits 60 seconds. Other idle handoffs wait 180 seconds. When a new assignment is queued behind preparation, the reminder asks the agent to check its checkpoint first.
+- HCO checks the live identity, idle status, empty prompt and reported jobs. Running tests and unfinished analysis stay protected. The monitor cannot discover every detached process. The agent must check the actual revision, approvals and evidence.
+- `--recover` skips the initial delay only. It shares the retry interval and limit with the monitor. An uncertain delivery counts toward the limit. HCO sends reminders, never a second copy of an operation.
+- Check `-l` or `--diagnose` for **ATTENTION** after the alert interval, an exhausted budget or a circular panel wait. Inspect `--panel-action status` and `--inbox list` before acting. A reminder is not proof of progress.
+- The watchdog uses managed panel and inbox records. Legacy teams get checkpoint recovery only. Existing monitor processes continue running their loaded code. The new launcher can diagnose and request a one-time recovery on an existing team. A fresh monitor picks up automatic checks.
+
+**Planned improvements.** The [coordination reliability plan](docs/coordination-reliability-plan.md) covers missed notifications, legitimate waits, monitor replacement, review safeguards and failure drills. It distinguishes current recovery behavior from proposed changes.
 
 ## Browse deferred proposals
 

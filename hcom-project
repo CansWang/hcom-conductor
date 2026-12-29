@@ -535,6 +535,7 @@ def launch_defaults(folder, config):
     snapshot = dict(max_workers=values["max_workers"] if "max_workers" in values else worker_limit(folder),
                     context=ctx.context_values(ctx.settings(folder / "context"), values.get("context"),
                                                values.get("prepare_threshold"), values.get("context_interval")))
+    snapshot["context"].update({k: values[k] for k in ctx.WATCH if k in values})
     if configured:
         snapshot["reviews"] = counts
     return snapshot
@@ -1633,6 +1634,8 @@ def main():
     mode.add_argument("--install", metavar="REPO", type=Path, help="install in a Git checkout, preserving local templates")
     mode.add_argument("--init", action="store_true", help="create files only")
     mode.add_argument("-l", "--list", action="store_true", help="list saved features, or open windows for a named feature")
+    mode.add_argument("--diagnose", action="store_true", help="inspect live coordination waits without sending")
+    mode.add_argument("--recover", action="store_true", help="request safe reminders for verified idle agents")
     mode.add_argument("--backlog", action="store_true", help="browse deferred proposals across this checkout")
     mode.add_argument("--projects", action="store_true", help="list saved features in this checkout")
     mode.add_argument("--stop", action="store_true", help="exit a named team with zero workers, keeping saved history")
@@ -1755,6 +1758,21 @@ def main():
     session = session_name(root, args.project)
     target = "=" + session
     bus = folder / "bus"
+    if args.diagnose or args.recover:
+        if (args.goal or args.config or args.prior or select_panel or args.coordination or setting_context
+                or setting_reviews or args.max_workers is not None or not private_feature(folder)):
+            parser.error("Use --diagnose or --recover alone with a saved feature name")
+        if args.recover and os.environ.get("HCOM_PROCESS_ID"):
+            parser.error("Use --recover from an operator terminal")
+        os.environ["HCOM_DIR"] = str(bus)
+        team = ctx.session_key(folder, session)
+        managed = ctx.managed_inbox(folder, session)
+        if ctx.settings(folder / "context", team)["mode"] not in ("assist", "auto"):
+            sys.exit("Watchdog disabled. Requires --context assist or auto.")
+        report = ctx.watchdog(folder, session, team, inbox.roster(session), managed=bool(managed),
+                              mode="recover" if args.recover else "diagnose")
+        ctx.show_health(report)
+        return
     if phase_command:
         if args.start_proposal is not None:
             return start_proposal(folder, args.start_proposal, args.child)

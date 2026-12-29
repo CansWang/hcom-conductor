@@ -163,3 +163,11 @@ class Context(unittest.TestCase):
                 self.assertIn('"outdated": true', out.getvalue())
                 self.assertIn("CLOSED. Do not resume", out.getvalue())
                 self.assertNotIn("next_candidate", out.getvalue())
+
+    def test_idle_boundary_without_usage_sample(self):
+        state = {}
+        entry = dict(name="lead")
+        ctx.observe(state, entry, ctx.DEFAULTS, (None, None, "historical"), 100, False)
+        self.assertNotIn("phase", entry)
+        ctx.observe(state, entry, ctx.DEFAULTS, (None, None, "new"), 101, False)
+        self.assertEqual(entry["phase"], "recover")

@@ -275,7 +275,9 @@ sys.stdout.write("200")
         self.prepare()
         for value in ('max_workers=true', 'plan_reviews=0', 'final_reviews=0.5', 'coordination="mixed"',
                       '[context]\nmode="run"', '[context]\ninterval=0', '[context]\nprepare_threshold=101',
-                      '[context]\nunknown=1', 'goal="work"', 'stop=true'):
+                      '[context]\nunknown=1', 'goal="work"', 'stop=true', '[context]\nmax_reminders=0',
+                      '[context]\nrecovery_seconds=false', '[context]\nreminder_seconds=0',
+                      '[context]\nalert_seconds=86401'):
             with self.subTest(value=value), self.assertRaises(ValueError):
                 panel.settings(self.profile("bad.toml", value))
         for args in (("--config", "../x.toml"), ("--config", "/x.toml"), ("--config", "demo/x.toml"),
@@ -629,3 +631,91 @@ sys.stdout.write("200")
         state["report"] += "tampered"
         with self.assertRaises(ValueError):
             panel.verified(state)
+
+    def test_compaction_stall_recovery(self):
+        """Round 370: the updated report needs a deferred seat and a compacted seat."""
+        import time
+        self.prepare()
+        with self.default.open("a") as out:
+            out.write("[context]\nrecovery_seconds=1\nreminder_seconds=60\nmax_reminders=2\n")
+        self.launch("--no-yolo")
+        self.env.update(HCOM_DIR=str(self.folder / "bus"), HCOM_PROCESS_ID="lead")
+        with sqlite3.connect(self.folder / "bus/hcom.db") as db:
+            db.execute("CREATE TABLE events(id INTEGER PRIMARY KEY, type TEXT, data TEXT)")
+            db.execute("INSERT INTO events VALUES(369,'life','{}')")
+        request = dict(id="round2", to=["review"], kind="review", text="Review plan", stage="plan",
+                       base=self.cmd("git", "rev-parse", "HEAD").strip())
+        msg = json.loads(self.cmd(APP, "demo", "--inbox", "send", stdin=json.dumps(request)))
+        self.event = msg["routes"][0]["event"]
+        self.assertEqual(self.event, 370)
+        self.env["HCOM_PROCESS_ID"] = "review"
+        self.cmd(APP, "demo", "--inbox", "claim", "round2")
+        self.act("review", "open")
+        seats = self.roles.keys() - {"lead"}
+        for role in seats:
+            self.act(role, "draft", text=role)
+        self.act("review", "allocate", tasks={r:"inspect" for r in seats})
+        for role in seats:
+            self.act(role, "result", verdict="CHANGES", blockers="order", text="evidence")
+        proposal = dict(recommendation="reorder", findings="order", verify="test", dissent="none")
+        self.act("review", "propose", **proposal)
+        def state():
+            with panel.inbox.database(self.folder, readonly=True) as db:
+                return panel.current(db)
+        old = panel.digest(state()["report"])
+        self.act("review-claude", "confirm", sha256=old)
+        self.act("review-codex", "challenge", text="wrong order")
+        self.act("review", "respond", role="review-codex", text="fixed")
+        self.act("review", "propose", **dict(proposal, recommendation="new order"))
+        sha = panel.digest(state()["report"])
+        self.assertNotEqual(sha, old)
+        self.act("review", "confirm", sha256=sha)
+        saved = state()
+        keys = saved["owners"]
+        entries = {key:dict(role=r, name=self.roles[r]["name"], status="waiting") for r,key in keys.items()}
+        entries[keys["review-codex"]].update(phase="deferred", request="prep", plan=saved["revision"])
+        entries[keys["review-claude"]].update(phase="recover", recovery="boundary")
+        entries[keys["lead"]].update(phase="deferred", request="leadprep", plan=saved["revision"])
+        path = self.folder/"context/state.json"
+        ctx.write(path, dict(team=saved["team"], agents=entries))
+        launch = ctx.read(self.folder/"launch.json")
+        self.assertEqual(launch["context"]["max_reminders"], 2)
+        launch["context"]["mode"] = "assist"
+        ctx.write(self.folder/"launch.json", launch)
+        self.act("review", "wake")
+        self.assertEqual(set(state()["notify"]), {"review-codex", "review-claude"})
+        notice = self.base/"notice"
+        notice.write_text("")
+        self.env.pop("HCOM_PROCESS_ID")
+        before = path.read_bytes()
+        diagnosis = self.cmd(APP, "demo", "--diagnose")
+        self.assertIn("panel #370 verify critique during preparation", diagnosis)
+        self.assertIn("restore checkpoint", diagnosis)
+        self.assertEqual(path.read_bytes(), before)
+        self.assertFalse(notice.read_text())
+        self.cmd(APP, "demo", "--context-interval", "1")
+        self.addCleanup(self.cmd, APP, "demo", "--context", "off")
+        def wait_for(count):
+            for _ in range(150):
+                if len(notice.read_text().splitlines()) >= count:
+                    return
+                time.sleep(.05)
+            self.fail(str(ctx.read(path)))
+        wait_for(2)
+        self.assertCountEqual(notice.read_text().splitlines(), ["@rcodex-rcodex", "@rclaude-rclaude"])
+        self.cmd(APP, "demo", "--recover")
+        self.assertEqual(len(notice.read_text().splitlines()), 2)
+        self.assertIn("Coordination health", self.cmd(APP, "demo", "-l"))
+        self.act("review-codex", "confirm", sha256=old, fail=True)
+        self.act("review-codex", "confirm", sha256=sha)
+        self.act("review-claude", "confirm", sha256=sha, fail=True)
+        self.cmd(APP, "demo", "--context-agent", "recovered", stdin=json.dumps(
+            dict(note="verified", settled=True, jobs={}, recovery="boundary")))
+        wait_for(3)
+        self.assertEqual(notice.read_text().splitlines()[-1], "@rclaude-rclaude")
+        self.act("review-claude", "confirm", sha256=sha)
+        self.act("review", "deliver")
+        self.env["HCOM_PROCESS_ID"] = "lead"
+        receipt = json.loads(self.cmd(APP, "demo", "--inbox", "claim", "panel-370"))
+        self.assertEqual(receipt["original"]["reply_to"], 370)
+        self.assertIn("CHANGES", receipt["original"]["text"])

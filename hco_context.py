@@ -21,6 +21,7 @@ ACTIONS = ("show", "checkpoint", "defer", "ready", "recovered")
 # interactive client. No terminal command injection is a supported fallback.
 LIMITATION = "assist only: no guarded compaction trigger"
 READY_TTL = 60
+WATCH = dict(recovery_seconds=60, reminder_seconds=180, alert_seconds=600, max_reminders=3)
 TAIL_BYTES = 1024 * 1024
 
 
@@ -91,7 +92,16 @@ def settings(path, team=None):
             or not 1 <= config["threshold"] <= 100 or type(config.get("interval")) is not int
             or not 1 <= config["interval"] <= 3600):
         raise ValueError("Invalid context settings")
+    validate_watch(config)
     return config
+
+
+def validate_watch(config):
+    for key, default in WATCH.items():
+        high = 10 if key == "max_reminders" else 86400
+        value = config.get(key, default)
+        if type(value) is not int or not 1 <= value <= high:
+            raise ValueError(f"context.{key} needs an integer from 1 to {high}")
 
 
 def context_values(config, mode=None, threshold=None, interval=None):
@@ -217,6 +227,8 @@ def display(folder, session):
         value = "unknown" if pct is None else f"{pct:.1f}% ({age}s ago)"
         warning = " high" if pct is not None and pct >= 85 else ""
         print(f"  {agent['role']} {agent['name']}  {value}{warning}  {agent['status']}")
+    if state.get("watchdog") and config["mode"] in ("assist", "auto"):
+        show_health(state["watchdog"])
 
 
 def members(session, *, starting=False):
@@ -359,7 +371,7 @@ def mark(state, entry, status, now):
 
 
 def clear_request(entry):
-    for key in ("request", "phase", "until", "cursor", "plan", "high", "low", "recovery", "delivery", "needs_notice"):
+    for key in ("request", "phase", "until", "cursor", "plan", "high", "low", "recovery", "delivery", "needs_notice", "panel_request"):
         entry.pop(key, None)
 
 
@@ -376,8 +388,9 @@ def observe(state, entry, config, sample, now, active):
         clear_request(entry)
         mark(state, entry, "observing", now)
     if compact and entry.get("compact") != compact:
+        known_session = entry.get("status") or entry.get("last") or entry.get("request") or entry.get("phase")
         entry["compact"] = compact
-        if config["mode"] != "observe" and (entry.get("last") or entry.get("request") or entry.get("phase") == "recover"):
+        if config["mode"] != "observe" and known_session:
             clear_request(entry)
             entry["phase"] = "recover"
     if entry.get("phase") == "recover":
@@ -636,10 +649,17 @@ def poll(folder, session, team, config, inbox=None):
                 mark(state, entry, "plan changed, waiting for fresh samples", now)
             sample, cursor = measured[key]
             request = observe(state, entry, config, sample, now, agent.get("status") == "active")
-            if inbox and entry.get("phase") == "recover" and not entry.get("recovery"):
+            if request and inbox and entry.get("phase") == "pending":
+                import hco_panel
+                with inbox.database(folder, readonly=True) as db:
+                    attempt = hco_panel.current(db)
+                    if (attempt and attempt["team"] == team and not attempt.get("sent")
+                            and attempt["owners"].get(agent["role"]) == key):
+                        entry["panel_request"] = attempt["request"]
+            if entry.get("phase") == "recover" and not entry.get("recovery"):
                 entry["recovery"] = secrets.token_hex(12)
                 entry["needs_notice"] = True
-            if inbox and entry.pop("needs_notice", False) and not request and entry.get("phase") == "recover":
+            if entry.pop("needs_notice", False) and not request and entry.get("phase") == "recover":
                 if agent.get("status") == "active":
                     request = entry["recovery"]
                 else:
@@ -653,7 +673,9 @@ def poll(folder, session, team, config, inbox=None):
                 elif cursor:
                     entry.update(phase="idle", cursor=cursor)
                     mark(state, entry, "checkpoint saved; manual or native compaction only", now)
-        state.update(agents=active, absent=dict(list(absent.items())[-64:]), poll=now, config=config, error=None)
+        if config["mode"] == "observe":
+            state.pop("watchdog", None)
+        state.update(watchdog_version=1, agents=active, absent=dict(list(absent.items())[-64:]), poll=now, config=config, error=None)
         # Save intent first. A crash or lost send receipt must not cause a retry.
         write(path / "state.json", state)
     for key, request, recovery in sends:
@@ -682,6 +704,187 @@ def poll(folder, session, team, config, inbox=None):
                 write(path / "state.json", state)
     if inbox:
         inbox.sweep(folder, session, team, roster)
+    elif config["mode"] in ("assist", "auto"):
+        roster = {a["role"]: (k, a) for k, a in agents.items()}
+        if len(roster) == len(agents):
+            watchdog(folder, session, team, roster, managed=False)
+
+
+def watch_snapshot(folder, team, agents, managed, state, policy):
+    """Read durable obligations under the context lock, never infer them from prose."""
+    import hco_phase
+    import hco_inbox
+    if state.get("team") != team:
+        return {}, ["Waiting for samples from this team."]
+    phase = hco_phase.paused(folder)
+    if phase:
+        return {}, [f"Phase {phase}. Coordination paused."]
+    entries = state["agents"]
+    tasks, issues = {}, []
+    pending = set()
+    if managed:
+        with hco_inbox.database(folder, readonly=True) as db:
+            if hco_inbox.get(db, "gap"):
+                return {}, ["HCOM history gap. Reconcile before recovery."]
+            tasks, issues = hco_inbox.watch_targets(db, team, agents, entries, policy)
+            pending = {row["owner"] for row in hco_inbox.pending(db)}
+    for role, (key, agent) in agents.items():
+        entry = entries.get(key)
+        if not entry:
+            tasks.pop(role, None)
+            continue
+        if entry.get("phase") == "recover":
+            # No panel or inbox work until recovery of this exact boundary.
+            tasks.pop(role, None)
+            if entry.get("recovery"):
+                tasks[role] = dict(token=entry["recovery"], label="restore checkpoint after compaction",
+                                   command="--context-agent show",
+                                   delay=0 if key in pending else policy["recovery_seconds"])
+        if role not in tasks:
+            continue
+        task = tasks[role]
+        task["key"] = key
+        note = read(folder / "context" / (key + ".json"))
+        if any(status != "recorded" for status in note.get("jobs", {}).values()):
+            task["protected"] = "job or analysis outstanding"
+        elif agent.get("status") != "listening":
+            task["protected"] = "agent not idle"
+        elif agent.get("unread_count") or agent.get("held_count"):
+            task["protected"] = "messages already waiting"
+    return tasks, issues
+
+
+def show_health(report):
+    print("Coordination health:", report["health"])
+    for line in report["issues"]:
+        print(" ", line)
+    for role, row in report["rows"].items():
+        print(f"  {role}: {row['label']} · {row['status']} · reminders {row['attempts']}")
+
+
+def safe_notice(folder, session, team, agent, task):
+    """One advisory wake only. No terminal input, original messages or approvals."""
+    if session_key(folder, session) != team:
+        return False
+    fresh = members(session).get(task["key"])
+    if (not fresh or fresh["name"] != agent["name"] or fresh.get("status") != "listening"
+            or fresh.get("unread_count") or fresh.get("held_count")):
+        return False
+    screen = json.loads(run("hcom", "term", agent["name"], "--json"))
+    if (screen.get("ready") is not True or screen.get("prompt_empty") is not True
+            or screen.get("input_text") != ""):
+        return False
+    if task.get("base") and run("git", "-C", folder.parent.parent, "rev-parse", "HEAD") != task["base"]:
+        return False
+    if task.get("stage") == "plan" and task.get("revision") != plan_id(folder):
+        return False
+    return True
+
+
+def watchdog(folder, session, team, agents, *, managed, mode="automatic"):
+    """Reserve bounded, idempotent reminders. The manual path shares the automatic budget."""
+    path = private_dir(folder)
+    report = dict(health="WAITING", issues=[], rows={})
+    if not path.exists():
+        report["issues"].append("Waiting for context monitoring.")
+        return report
+    due = {}
+    with locked(path):
+        config = settings(path, team)
+        if config["mode"] not in ("assist", "auto"):
+            report["health"] = "DISABLED"
+            return report
+        policy = {k: config.get(k, v) for k, v in WATCH.items()}
+        state = read(path / "state.json")
+        tasks, issues = watch_snapshot(folder, team, agents, managed, state, policy)
+        report["issues"] = issues
+        previous = state.get("watchdog", {}).get("rows", {})
+        now = time.time()
+        for role, task in tasks.items():
+            row = previous.get(role, {}).copy()
+            if row.get("token") != task["token"] or row.get("key") != task["key"]:
+                row = dict(key=task["key"], token=task["token"], since=now, attempts=0)
+            report["rows"][role] = row
+            row["label"] = task["label"]
+            if task.get("protected"):
+                row["status"] = task["protected"]
+                if task["protected"] == "messages already waiting":
+                    if now - row["since"] >= policy["alert_seconds"]:
+                        issues.append(f"{role} has unread or held messages. Check the terminal.")
+                else:
+                    row["since"] = now
+                continue
+            elapsed = max(0, int(now - row["since"]))
+            row["status"] = f"waiting {elapsed}s"
+            exhausted = row["attempts"] >= policy["max_reminders"]
+            if exhausted or elapsed >= policy["alert_seconds"]:
+                issues.append(f"{role} needs operator attention. Inspect --diagnose and saved evidence.")
+            if not task["command"] or exhausted:
+                continue
+            if row["attempts"] and now - row["last"] < policy["reminder_seconds"]:
+                row["status"] = row.get("delivery", "reminder reserved")
+                continue
+            if elapsed >= task["delay"] or mode == "recover":
+                row["status"] = "reminder due"
+                due[role] = task
+        if mode == "diagnose" and state.get("watchdog_version") != 1:
+            issues.append("No background watchdog sample yet. Older monitors need a restart.")
+        report["health"] = "ATTENTION" if issues else "WAITING" if tasks else "CLEAR"
+        if mode == "diagnose" or state.get("team") != team:
+            return report
+        if state.get("watchdog") != report:
+            state["watchdog"] = report
+            write(path / "state.json", state)
+
+    for role, task in due.items():
+        agent = agents[role][1]
+        try:
+            eligible = safe_notice(folder, session, team, agent, task)
+        except ERRORS:
+            eligible = False
+        with locked(path):
+            state = read(path / "state.json")
+            if settings(path, team) != config or state.get("team") != team:
+                break
+            current, _ = watch_snapshot(folder, team, agents, managed, state, policy)
+            row = state.get("watchdog", {}).get("rows", {}).get(role)
+            if current.get(role) != task or not row or row != report["rows"][role]:
+                continue
+            if not eligible:
+                row["status"] = "waiting for verified session, revision and empty prompt"
+            else:
+                row.update(last=time.time(), attempts=row["attempts"] + 1, status="reminder reserved")
+                if task["command"] == "--context-agent show":
+                    state["agents"][task["key"]].pop("needs_notice", None)
+            report["rows"][role] = row
+            write(path / "state.json", state)
+        if not eligible:
+            continue
+        command = task["command"]
+        if task.get("preparation"):
+            instruction = ("Keep new assignments queued. Verify existing obligations and background jobs. "
+                           "Only when settled, save the checkpoint with --context-agent ready. Do not compact.")
+        elif command == "--context-agent show":
+            instruction = ("Restore your checkpoint, reconcile jobs and messages, then acknowledge with "
+                           "--context-agent recovered using the current recovery ID if required. Recheck pending work.")
+        else:
+            instruction = ("Check the current revision, instructions and evidence. Finish only the outstanding step. "
+                           "Verify a revised critique independently before confirming or challenging it.")
+        try:
+            run("hcom", "send", "--from", "hco-context", "@" + agent["name"], "--intent", "request",
+                "--", f"Coordination check: {task['label']}. At a safe boundary run hco {folder.name} {command}. "
+                f"{instruction} Never repeat completed work or assume approval. No new assignment.")
+            delivery = "reminder sent"
+        except ERRORS:
+            delivery = "delivery uncertain"
+        with locked(path):
+            state = read(path / "state.json")
+            saved = state.get("watchdog", {}).get("rows", {}).get(role)
+            if state.get("team") == team and saved == row:
+                saved.update(status=delivery, delivery=delivery)
+                report["rows"][role] = saved
+                write(path / "state.json", state)
+    return report
 
 
 def monitor(folder, session, team, fd):

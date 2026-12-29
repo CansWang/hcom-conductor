@@ -101,8 +101,9 @@ def settings(path, *, required=False, fingerprints=None):
     if "context" in data:
         context = data["context"]
         require(isinstance(context, dict), f"{path}: expected [context]")
-        unknown = context.keys() - {"mode", "interval", "prepare_threshold"}
+        unknown = context.keys() - {"mode", "interval", "prepare_threshold"} - ctx.WATCH.keys()
         require(not unknown, f"{path}: unknown context settings {unknown}")
+        ctx.validate_watch(context)
         if "mode" in context:
             require(context["mode"] in ctx.MODES, f"{path}: invalid context.mode")
         for key, high in (("prepare_threshold", 100), ("interval", 3600)):
@@ -190,6 +191,7 @@ def config(folder, args):
             sources[key] = "command"
         elif key in saved:
             options[key] = saved[key]
+    options.update({key: saved[key] for key in ctx.WATCH if key in saved})
     return dict(names=names, model=model, default_yolo=saved.get("yolo", False),
                 sources=sources, files=files, options=options, fingerprints=fingerprints)
 
@@ -606,6 +608,31 @@ def summary(state):
     )
 
 
+def obligations(state):
+    """Return only the next actionable panel seats, never a broadcast."""
+    seats = state["seats"].keys()
+    if state.get("sent"):
+        return {}  # The inbox owns the verified reply from here.
+    if seats - state["drafts"].keys():
+        return {r: "draft" for r in seats - state["drafts"].keys()}
+    if not state["tasks"]:
+        return {"review": "allocate"}
+    if seats - state["results"].keys():
+        return {r: "result" for r in seats - state["results"].keys()}
+    if state["challenges"].keys() - state["responses"].keys():
+        return {"review": "respond"}
+    if not state.get("report"):
+        return {"review": "propose"}
+    missing = seats - state["confirmations"].keys()
+    return {r: "verify critique" for r in missing} if missing else {"review": "deliver"}
+
+
+def continuing(state, role, entry):
+    # A draft or opened chair request proves participation even for older sessions.
+    return (role == "review" or role in state["drafts"]
+            or entry.get("panel_request") == state["request"])
+
+
 def wake(folder, session, team, agents):
     with inbox.gate(folder, team) as holds, inbox.database(folder) as db:
         state = current(db)
@@ -706,7 +733,6 @@ def command(folder, session, action, revision, history, can_open=None):
         require(not inbox.get(db, "gap"), "Reconcile HCOM history before proceeding")
         if action == "open":
             phases.guard(folder)
-            require(agents[actor][0] not in holds, "Finish context recovery before starting review")
             require(actor == "review" and not state, "Only the chair may open one attempt at a time")
             event = data.get("request")
             require(
@@ -716,6 +742,13 @@ def command(folder, session, action, revision, history, can_open=None):
                 "Expected a fresh request event",
             )
             body = route(db, agents, event, "lead", "review")
+            key = agents[actor][0]
+            if key in holds:
+                claimed = db.execute("""SELECT 1 FROM deliveries WHERE generation=? AND event=?
+                                        AND owner=? AND state='PROCESSING'""",
+                                     (inbox.get(db, "generation"), event, key)).fetchone()
+                require(holds[key] in inbox.DRAINING and claimed,
+                        "Finish recovery before starting a new review")
             if can_open:
                 can_open(body["stage"])
             require(body.get("base") == base and not body.get("reply_to"), "Review base mismatch")
@@ -750,9 +783,13 @@ def command(folder, session, action, revision, history, can_open=None):
         if action == "wake":
             targets = roles.keys() - {actor}
         elif action != "open":
-            if action == "draft":
-                require(agents[actor][0] not in holds, "Finish context recovery before starting a draft")
+            key = agents[actor][0]
+            if key in holds:
+                entry = ctx.read(folder / "context/state.json")["agents"].get(key, {})
+                require(holds[key] in inbox.DRAINING and (action == "signal" or continuing(state, actor, entry)),
+                        "Finish context recovery before starting a new panel obligation")
             targets = step(state, actor, action, data)
+            state["notify"].pop(actor, None)
         state["notify"].update({r: state["owners"][r] for r in targets})
         inbox.put(db, ACTIVE, json.dumps(state))
         print(summary(state))
@@ -804,7 +841,9 @@ def instructions(command, roles, role):
     return (
         f" You are {role} on {roles}. 'review' is the working chair. Stay idle until assigned. "
         "Never edit project files, launch more reviewers, or message the implementation lead individually. "
-        f"Run {cli} status on notices and after recovery. Actions use {cli} ACTION with one JSON object "
+        f"Run {cli} status on notices and after recovery. Finish the same request while draining. "
+        "Verify each updated critique before confirming. Never open a new round on a reminder. "
+        f"Actions use {cli} ACTION with one JSON object "
         "on stdin including request (integer original lead HCOM event) every time. Chair: claim the "
         "managed request and use open. All: independently inspect the exact revision, draft with text "
         "(risks and checks). Wait until all drafts are saved. Chair: allocate with tasks mapping each "

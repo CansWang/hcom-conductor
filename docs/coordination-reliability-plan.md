@@ -1,0 +1,96 @@
+# HCO coordination reliability plan
+
+**TL;DR** Save every handoff before attempting delivery. Show who owes the next step, protect active work and recover only the unfinished step. Start with the two places where a crash can leave a review stuck. All changes and checks below are proposed.
+
+HCO is the conductor. HCOM carries messages between agents. A wake notice asks an agent to inspect saved work. A receipt links a message to a recorded HCOM event. Neither proves that the work is finished.
+
+## What the recovery taught us
+
+**TL;DR** The replacement [watchdog](../README.md#recover-stalled-handoffs) recovered a real planning review in about two minutes. In the next round, an idle chair looked stuck while another reviewer was still working.
+
+On December 29, 2026, two peers still owed confirmation of the revised critique for request #370. One was preparing for compaction and the other needed to restore context. The replacement monitor reminded agents, all three seats confirmed the same report and the chair delivered **CHANGES** in event #633. The lead moved on to request #663. HCOM later warned the lead about the idle chair even though the panel was waiting for Claude's draft.
+
+Simplified view of the second observation. Arrows mean “waiting for.”
+
+```text
+Lead ──► Chair ──► All independent drafts
+                   ├─ Gemini    saved
+                   ├─ Codex     saved
+                   └─ Claude    working  ◄── next action belongs here
+```
+
+1. While Claude is working, show the chain and leave everyone alone.
+2. If Claude becomes idle with a missing draft, check its identity, revision, jobs, prompt and compaction state before reminding it.
+3. Once the last draft is saved, the chair owes allocation. An old draft reminder must expire.
+
+This observation supports the recovery approach. It does not establish why every original notice failed or how often failures occur.
+
+## 1. Make delivery survive interruption
+
+**TL;DR** Ship this first. A crash may delay a notice. It must never erase the obligation or authorize repeating a task.
+
+Two gaps in [panel handling](../hco_panel.py) need separate fixes. `wake()` removes pending recipients before sending. `step("deliver")` marks a report sent before `command()` publishes it and submits the lead's inbox entry. Meanwhile `obligations()` treats a sent report as finished.
+
+```text
+Saved obligation ──► reserved attempt ──► matching receipt ──► action recorded
+        ▲                    │                   │
+        │              crash or timeout     still waiting
+        └── reconcile ◄──────┘              for the agent
+```
+
+- **Notices.** Add a versioned table of pending notices to the existing private [inbox database](../hco_inbox.py). Save the obligation and its notice in one transaction. Identify each by team, bus generation, recipient session, request or task, stage, revision, step and report digest when relevant. A new critique invalidates old confirmations and their pending notices.
+- **Sending.** Route panel wakes, inbox reminders and watchdog reminders through one reservation path. Claim one attempt with an expiry, commit, then send outside locks. Recheck live ownership, phase, dependencies and target before sending. Record the result only if the reservation still matches. Manual recovery and automatic retries share the same persisted budget across restarts.
+- **Ambiguity.** After timeout or crash, check for the matching receipt and completed action first. Retry only an advisory notice within budget. If receipt correlation is unavailable, show uncertainty. Never automatically resend an original assignment or verdict. Surface unresolved `sending`, `uncertain`, blocked or unbound deliveries with the specific evidence needed to reconcile them.
+- **Verdicts.** Atomically seal the verified report and save its unique `panel-<request>` envelope through `submit()`. Preserve the chair as author. Rebuild a missing critique file from sealed content before routing. Only a matching chair-to-lead receipt establishes delivery. Only a verified archive closes the round. Recover a missing envelope from an older sealed report only after verifying the original request, owners, confirmations and absence of a prior delivery. Otherwise stop for reconciliation.
+
+## 2. Explain waits and detect missing progress
+
+**TL;DR** Use one read-only dependency view for status, diagnosis and recovery. Give reminders only to the person who can actually move the work forward.
+
+Extend [`watch_targets()`](../hco_inbox.py), [`obligations()`](../hco_panel.py) and [`watch_snapshot()`](../hco_context.py). Derive the view from existing records rather than maintaining a second task list. Show the owner, expected evidence, dependency, last meaningful change, elapsed time and next safe action in `-l` and `--diagnose`.
+
+| Evidence | Proposed behavior |
+| --- | --- |
+| Panel wait, inbox prerequisite, worker report or explicit human decision pending | Follow the dependency to its owner. Explain legitimate waits. Treat an HCOM idle warning as a hint. |
+| New work during preparation | Queue it. Allow only verified continuations of work already underway. After compaction restore the checkpoint and reconcile jobs before resuming. |
+| Active tool, running job, unfinished analysis or user input | Protect the agent. Track the last milestone separately from activity. Show overdue progress for inspection without sending commands. |
+| Idle owner with an actionable obligation | Apply the existing safety checks, delay and reminder limit. Cancel stale notices on progress or ownership change. |
+| Dependency cycle, missing owner, failed prerequisite, history gap or conflicting evidence | Show the exact chain and request operator attention. Never infer success. |
+| Closing or closed phase | Preserve closure rules. Surface unresolved evidence without starting work or reopening the phase. |
+
+Count a saved draft, test result, verified receipt, checkpoint acknowledgement or archived verdict as progress for its corresponding step. Repeated status queries, reminders and unrelated activity cannot reset that clock. Reconcile after startup, compaction and before shutdown. Keep uncertain work visible and preserve the zero-worker shutdown rule.
+
+## 3. Supervise the monitor
+
+**TL;DR** A stopped monitor cannot restart itself. Give it a small independent supervisor and a safe replacement path.
+
+Extend [monitor lifecycle handling](../hco_context.py) and the [launcher](../hcom-project). On new launches, use a lightweight parent process to supervise the existing monitor. No extra model, worker slot or interactive pane. Record monitor version, team identity, last attempted poll, last successful sweep and last error separately. A failed poll must not count as healthy.
+
+- Restart a confirmed exited child only for the same live team with monitoring enabled. Require the exclusive monitor lock. Limit restarts to three in ten minutes with increasing delays. A stale heartbeat with a live lock holder requires inspection. Report a missing supervisor on status or reattachment.
+- Plan an operator-only `hco demo --restart-monitor`. Verify the exact process, team and lock, request a clean exit at a poll boundary, wait for lock release and verify a successful replacement sweep. Refuse ambiguous identities, concurrent shutdown or incompatible state. On failure, report the last completed step and preserve the records. Never kill an agent or toggle monitoring off.
+- Keep existing context settings, checkpoint identifiers, pending notices and retry counts. With monitoring off, leave it off. In observe mode send nothing.
+
+## 4. Protect approval and reviewer identity
+
+**TL;DR** Recovery must never create approval. Deliver these checks before enabling reviewer replacement.
+
+Address the [earlier findings](weaknesses.md) in [worker dispatch, review recording and reattachment](../hcom-project). Require a valid plan gate even before the first recorded review. Verify the worker checkout descends from the reviewed base for ordinary approvals and explicit acceptance. For single reviewers, verify sender, recipient, linked request, stage, revision and structured verdict before archiving. Retain existing panel checks and distinct human acceptance. Flag unverifiable historical records for reconciliation without rewriting them.
+
+For a missing reviewer, offer operator-confirmed replacement of just that seat. Recheck jobs, ownership, client preflight and permissions. Preserve evidence, retire the previous identity and reject late replies. For an open round, supersede the incomplete attempt and request fresh independent verification without charging a completed round. Never inherit another seat's confirmation. Escalate ambiguous deliveries or a missing chair with a sealed verdict before replacement.
+
+## Rollout and planned verification
+
+**TL;DR** Ship in small stages. Rehearse crashes in disposable teams before enabling automatic repair. Leave existing live teams untouched by installation.
+
+1. Add read-only diagnostics and reproduce the failure cases first. Compare proposed decisions with recorded actions without sending messages.
+2. Introduce additive, versioned storage under the feature lock on fresh starts. Run delivery recovery, then dependency-aware reminders, then supervision. Preserve existing thresholds and overrides. Explicitly upgrade saved teams while stopped. A monitor-only swap requires compatible storage and protocol versions. Legacy teams retain checkpoint-only assistance.
+3. Roll out review guards separately, then operator-controlled replacement. On rollback disable new senders, retain pending records and refuse incompatible writers. Keep old review logs, reports and checkpoints readable. No sizing, simulation or application-data changes.
+
+| Planned checks | Required outcome |
+| --- | --- |
+| [Panel](../tests/test_panel.py) and [inbox](../tests/test_inbox.py) drills interrupt before send, after send before receipt, after sealing and before archive | Every handoff is recoverable or explicitly flagged. One recorded verdict, zero duplicated operations, no stale confirmation. |
+| Replay #370 and #663, simultaneous manual and automatic recovery, worker returns during lead preparation, mixed dependency cycle | Both peers can finish the revised critique. No reminder to a legitimately waiting chair. One reserved attempt per eligible step. |
+| [Context](../tests/test_context.py) and [launcher](../tests/test_launcher.py) drills cover monitor exit, hung poll, lock contention, failed replacement, disabled mode and concurrent stop | At most one monitor sends. Preserve agent identities and retry budgets. No restart after shutdown. |
+| Wrong sender, stale verdict, unrelated checkout, replacement and late replies, [closed phase](../tests/test_phase.py) | Zero unauthorized launches, approvals or reopened phases. No lost evidence. |
+
+Run focused tests first, then `python3 -B -m unittest discover -s tests -v` in isolated scratch storage. Add a rerunnable synthetic drill under [benchmarks](../benchmarks/) with deterministic clocks and fake clients, followed by an opt-in disposable live rehearsal. Compare against the current watchdog on the same event sequences. Report recovery time, missed handoffs, duplicates, unnecessary reminders and human interventions. Keep raw traces private. Publish only sanitized scenarios, scripts and aggregate results.

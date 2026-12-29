@@ -34,7 +34,7 @@ Use `hco demo --panel-action status` after a notice, interruption or compaction.
 
 **TL;DR** Apply these rules only when the launcher says managed coordination. Use the feature's inbox for assignments, reviews, worker deliveries and feedback. Read the full original and verify authority before acting. Replace `demo` with your feature name.
 
-1. After assignment, at milestones and after any compaction, run `hco demo --inbox list`. If a hold is active, finish only current obligations. A lead finishes active integration and queues new reports. A reviewer delivers the current verdict and defers the next review. A worker secures its edits and test evidence. Respect cancellations and urgent user instructions immediately.
+1. After assignment, at milestones and after any compaction, run `hco demo --inbox list`. While preparing a checkpoint, finish only current obligations. After compaction, reconcile the checkpoint first. A lead may record a verified result from an existing assignment. Defer new integration work. A reviewer delivers the current verdict and defers the next review. A worker secures its edits and test evidence. Respect cancellations and urgent user instructions immediately.
 2. Submit a JSON object on standard input. Choose a unique, stable ID before sending and keep the original until storage succeeds. Address exact roles `lead`, `review` or `work-TASK`. Supply `after` as an optional list of predecessor IDs. The launcher defaults to the plan revision. Supply the exact reviewed revision and stage for reviews.
 3. Check the returned routes. `queued` means HCO has the original. A worker may exit after durable delivery and normal completion checks. Include `"include_report":true` to preserve the bytes of the UTF-8 task report with the message. A review requires real event numbers. The original author uses `--inbox retry ID` when the recipient is available. Never repeat an uncertain send blindly. A storage receipt cannot approve or count a review.
 4. Use `--inbox show ID` to read full details and `--inbox ack ID` to acknowledge without starting. Reconcile `PROCESSING` rows against actual results before following `next_candidate`. Check dependencies, scope, approvals and revision. Run `--inbox claim ID` before starting eligible work. A claim also acknowledges delivery. A worker claims the launch assignment from its prompt. Never treat a direct import or an old session's work as fresh authorization.
@@ -55,6 +55,14 @@ echo '{"result":"Linked HCOM verdict event 43"}' | hco demo --inbox complete pla
 
 The lead claims the verdict, records the exchange with `--record-review`, then completes the verdict's inbox entry with the saved review reference. The inbox cannot replace either independent assessment.
 
+## Coordination reminders
+
+**TL;DR** A reminder asks you to check saved state. It neither proves that work remains nor grants new authority.
+
+1. If you have compacted, restore and acknowledge your checkpoint first. Check the live panel status and inbox again after recovery.
+2. During preparation finish only existing obligations. Use the original `reply_to` event, stage and revision for a reply. Workers attach their existing report using `include_report`. For a panel reminder, match the current request and read the latest critique before confirming the exact hash or challenging it. Check whether your step already succeeded.
+3. Honor recorded waits, job ownership, phase closure and user approvals. Do not replay an uncertain operation, send a separate panel verdict or start new work on a reminder.
+
 ## Save and restore context
 
 **TL;DR** When context assistance is enabled, save a short checkpoint at milestones. A preparation request gives you time to finish and record work. Never interrupt a job, type a compaction command, start a task or infer approval from that message.
@@ -62,7 +70,7 @@ The lead claims the verdict, records the exchange with `--record-review`, then c
 Use the assigned session’s shell and replace `demo` with your feature. Run `hco demo --context-agent show` to see your request ID, plan revision and last checkpoint. Use only your own note. This channel stores private coordination notes separately from project edits and review evidence. If access is unavailable, report that limitation and keep working within your existing authorization.
 
 1. Use `--context-agent checkpoint` at milestones. Send a JSON object on standard input with a short `note` and a `jobs` object. Cover the goal, current step and revision, decisions and reasons, authority, results, evidence paths, open findings, pending messages and next step. Omit secrets and raw logs. Track every test, simulation, child and detached job through `running`, `finished`, `analyzed` and `recorded`, including failures or cancellation.
-2. On a preparation request, use `defer` with the current request ID and the reason if work remains. Continue at your own pace. The monitor will not remind you. For example, after a test exits, analyze the result and save evidence before marking it recorded.
+2. On a preparation request, use `defer` with the current request ID and the reason if work remains. Continue at your own pace. HCO can still remind you to finish the current review. Do not start another assignment. For example, after a test exits, analyze the result and save evidence before marking it recorded.
 3. Submit `ready` with the same ID only once all jobs are recorded, edits and approvals are settled, messages reconciled and review handoffs confirmed. The lead must save both verdicts when applicable. A reviewer must confirm receipt. A worker that has finished should report and exit normally. For managed teams, follow the returned resume guidance after saving. In assist mode routine work is released immediately. Legacy teams end the turn after saving. Readiness expires after 60 seconds or detected new activity. Check `show` again before any later acknowledgment.
 4. After native compaction, reload instructions and check the note against PLAN.md, STATUS.md, the current revision, review evidence, permissions, jobs and unread messages. Treat outdated notes as historical. When recovery is pending, use `recovered` with an updated note, recorded jobs and `"settled":true` after reconciliation. Managed agents must echo the exact current `recovery` identifier from `show`. Compare the plan, actual worktree, approvals and all unfinished inbox entries, including previously acknowledged ones. Resume only authorized work. Never replay completed jobs or treat a checkpoint as a review.
 

@@ -267,6 +267,42 @@ def pending(db, owner=None):
     return [dict(r) for r in db.execute(query + " ORDER BY seq,recipient", args)]
 
 
+DRAINING = ("pending", "deferred")
+
+
+def continuation(db, row, body):
+    """Prove the reverse route of a previously accepted task, never trust a label alone."""
+    if row["transport"] == "direct" or not row["author"] or not row["owner"]:
+        return False
+    if body.get("reply_to"):
+        if not row["generation"] or row["generation"] != get(db, "generation"):
+            return False
+        parent = db.execute("SELECT body" + JOIN + """
+            WHERE generation=? AND event=? AND owner=? AND author=? AND transport='routed'
+            AND state IN ('PROCESSING','PROCESSED')""",
+            (row["generation"], body["reply_to"], row["author"], row["owner"])).fetchone()
+        if not parent:
+            return False
+        request = json.loads(parent["body"])
+        return (not request.get("reply_to") and request.get("revision") == body.get("revision")
+                and request.get("stage") == body.get("stage")
+                and (request.get("kind") == "review") == (body.get("kind") == "review"))
+    if row["recipient"] == "lead" and body.get("report") and body.get("stage") == "plan":
+        # The launcher binds the assignment to a specific worker pane and lead.
+        for assigned in db.execute("SELECT body,recipient" + JOIN + """
+                WHERE owner=? AND transport='launch' AND state IN ('PROCESSING','PROCESSED')""",
+                (row["author"],)):
+            task = json.loads(assigned["body"])
+            if (task.get("lead") == row["owner"] and task["revision"] == body.get("revision")
+                    and body["report"]["path"] == "reports/" + assigned["recipient"][5:] + ".md"):
+                return True
+    return False
+
+
+def paused_for(db, row, body, hold):
+    return bool(hold) and not (hold in DRAINING and continuation(db, row, body))
+
+
 def outstanding(db, owner, paused):
     """Suggest eligible work without re-claiming interrupted effects."""
     items = pending(db, owner)
@@ -278,12 +314,16 @@ def outstanding(db, owner, paused):
             continue
         if item["transport"] in ("uncertain", "sending", "blocked", "direct"):
             continue
-        body = json.loads(db.execute("SELECT body FROM messages WHERE id=?", (item["id"],)).fetchone()[0])
+        row = db.execute("SELECT *" + JOIN + "WHERE id=? AND recipient=?",
+                         (item["id"], item["recipient"])).fetchone()
+        body = json.loads(row["body"])
+        if paused_for(db, row, body, paused):
+            continue
         if (body.get("kind") == "review" and not item["event"]) or dependencies_pending(db, body):
             continue
         ready.append(item["id"])
     return dict(pending=items, reconcile_processing=resume,
-                next_candidate=ready[0] if ready and not (paused or get(db, "gap") or resume) else None)
+                next_candidate=ready[0] if ready and not (get(db, "gap") or resume) else None)
 
 
 def dependencies_pending(db, body):
@@ -352,7 +392,7 @@ def transition(db, mid, role, key, action, evidence, holds, revision, phase=None
             log(db, mid, role, "ACKNOWLEDGED")
         new = "ACKNOWLEDGED"
         if action == "claim":
-            if key in holds or get(db, "gap"):
+            if paused_for(db, row, body, holds.get(key)) or get(db, "gap"):
                 raise ValueError("Dispatch paused. Finish checkpoint or reconcile history")
             if row["transport"] != "direct":
                 check_revision(body, revision)
@@ -418,12 +458,14 @@ def dispatch(folder, session, team, agents, role, mid, revision):
             target = row["recipient"]
             if row["transport"] not in ("queued", "reminded") or row["state"] != "SAVED":
                 continue
-            if row["owner"] in holds or get(db, "gap") or target not in agents:
+            if get(db, "gap") or target not in agents:
                 continue
             owner, peer = agents[target]
             if not owner or owner != row["owner"]:
                 continue
             body = json.loads(row["body"])
+            if paused_for(db, row, body, holds.get(owner)):
+                continue
             if work_held(phases.paused(folder), body, target):
                 db.execute("UPDATE deliveries SET reason=? WHERE id=? AND recipient=?",
                            ("Phase paused. Inspect and reconcile", mid, target))
@@ -474,6 +516,92 @@ def dispatch(folder, session, team, agents, role, mid, revision):
         return [dict(r) for r in db.execute("SELECT recipient,state,transport,event,reason FROM deliveries WHERE id=?", (mid,))]
 
 
+def watch_targets(db, team, agents, entries, policy):
+    """Build advisory notices from recorded obligations. Never retry original effects."""
+    import hco_panel as panel
+    targets = {}
+    queued = set()
+    issues = []
+    attempt = panel.current(db)
+    if attempt:
+        if attempt["team"] != team or any(agents.get(role, (None,))[0] != key
+                                          for role, key in attempt["owners"].items()):
+            return {}, ["Panel identities changed or missing. Inspect --panel-action status."]
+        request = attempt["request"]
+        waits = attempt["waits"]
+        for role, wait in waits.items():
+            path = [role]
+            while path[-1] in waits:
+                owner = waits[path[-1]]["owner"]
+                if owner in path:
+                    issues.append("Circular panel wait: " + " -> ".join(path + [owner]))
+                    break
+                path.append(owner)
+            if issues:
+                break
+        for role, step in panel.obligations(attempt).items():
+            key = attempt["owners"][role]
+            entry = entries.get(key, {})
+            held = entry.get("phase") in DRAINING
+            blocked = role in waits or (held and not panel.continuing(attempt, role, entry))
+            label = f"panel #{request} {step}"
+            if role in waits:
+                label += " waiting for " + waits[role]["owner"]
+            elif blocked:
+                queued.add(role)
+                continue
+            elif held:
+                label += " during preparation"
+            # A changed report needs a new confirmation. Another seat confirming
+            # the same report does not restart this seat's timer.
+            token = fingerprint((request, step, attempt["revision"], attempt.get("report"), waits.get(role)))
+            targets[role] = dict(token=token, label=label, command=None if blocked else "--panel-action status",
+                                 delay=0 if held and role in attempt["notify"] else policy["reminder_seconds"],
+                                 base=attempt["base"], stage=attempt["stage"], revision=attempt["revision"])
+    for row in db.execute("SELECT *" + JOIN + "WHERE " + OPEN + " ORDER BY seq"):
+        role = row["recipient"]
+        if agents.get(role, (None,))[0] != row["owner"] or not row["owner"]:
+            continue
+        body = json.loads(row["body"])
+        if row["transport"] not in ("routed", "reminded", "queued") or dependencies_pending(db, body):
+            continue
+        hold = entries.get(row["owner"], {}).get("phase")
+        if hold == "recover":
+            continue
+        if hold in DRAINING and row["state"] != "PROCESSING" and not continuation(db, row, body):
+            queued.add(role)
+            continue
+        if attempt and row["event"] == attempt["request"]:
+            continue  # The panel already knows which seat owes the next action.
+        if row["state"] == "PROCESSING" and body.get("kind") != "review":
+            continue  # No evidence that a running task is stalled.
+        command = "--inbox list"
+        if body.get("kind") == "review" and not row["event"]:
+            # A review requires an original HCOM receipt from its author.
+            role = next((r for r, (k, _) in agents.items() if k == row["author"]), None)
+            if not role:
+                continue
+            source_hold = entries.get(row["author"], {}).get("phase")
+            if source_hold in DRAINING and not continuation(db, row, body):
+                continue
+            command = "--inbox retry " + row["id"]
+        targets.setdefault(role, dict(token=fingerprint((row["id"], row["state"], row["transport"])),
+                                      label=f"inbox {row['id']} ({row['state']})", command=command,
+                                      delay=policy["reminder_seconds"], stage=body.get("stage"),
+                                      revision=body.get("revision")))
+    # A later request may arrive after a reviewer finished its previous turn
+    # without acknowledging preparation. Ask about that checkpoint only.
+    for role in sorted(queued - targets.keys()):
+        entry = entries[agents[role][0]]
+        if attempt and role in attempt["waits"]:
+            continue
+        if entry.get("request"):
+            targets[role] = dict(token=entry["request"], label="new work waiting for checkpoint",
+                                 command="--context-agent show", preparation=True,
+                                 delay=policy["reminder_seconds"])
+    return targets, issues
+
+
 def sweep(folder, session, team, agents):
     """Capture direct events. Nudge released recipients or the original review author once."""
     notices = []
@@ -483,21 +611,15 @@ def sweep(folder, session, team, agents):
         if get(db, "gap") or phases.paused(folder):
             return
         panel_active = get(db, "panel/current") not in (None, "null")
-        for owner, agent in agents.values():
-            if holds.get(owner) == "recover" and agent.get("status") == "listening" and pending(db, owner):
-                entry = context.read(folder / "context/state.json")["agents"].get(owner, {})
-                recovery = entry.get("recovery")
-                if recovery and get(db, "wake/" + owner) != recovery:
-                    notices.append((agent["name"], None))
-                    put(db, "wake/" + owner, recovery)
         for row in db.execute("SELECT *" + JOIN + "WHERE transport='queued' AND state='SAVED'"):
             owner, mid = row["owner"], row["id"]
-            if owner in holds or not owner:
+            body = json.loads(row["body"])
+            if not owner or paused_for(db, row, body, holds.get(owner)) or dependencies_pending(db, body):
                 continue
-            review = json.loads(row["body"]).get("kind") == "review"
+            review = body.get("kind") == "review"
             key = row["author"] if review else owner
             agent = next((a for k, a in agents.values() if k == key), None)
-            if not agent or key in holds:
+            if not agent or paused_for(db, row, body, holds.get(key)):
                 continue
             cmd = "retry " + mid if review else "list"
             notices.append((agent["name"], cmd))
@@ -509,10 +631,11 @@ def sweep(folder, session, team, agents):
     for name, cmd in set(notices):
         if phases.paused(folder) or context.session_key(folder, session) != team:
             return
-        action = "--inbox " + cmd if cmd else "--context-agent show"
+        action = "--inbox " + cmd
         context.run("hcom", "send", "--from", "hco-inbox", "@" + name, "--intent", "request",
                     "--", f"Pending coordination. Run hco {folder.name} {action} at the next safe boundary. "
                     "Check existing authorization and evidence before acting.")
+    context.watchdog(folder, session, team, agents, managed=True)
 
 
 def command(folder, session, argv, revision, *, payload=None):
@@ -616,7 +739,7 @@ def command(folder, session, argv, revision, *, payload=None):
                 starting.clear()
         elif action == "list":
             result = dict(hold=holds.get(key), gap=get(db, "gap"), phase=phase,
-                          **outstanding(db, key, key in holds or phase))
+                          **outstanding(db, key, phase or holds.get(key)))
         elif action == "show":
             result = details(db, mid, key)
         elif action != "retry":
@@ -650,14 +773,16 @@ def details(db, mid, key=None):
 def guidance(command):
     cli = command + " --inbox"
     return (f"Managed coordination v1. After assignment, at each milestone and after recovery run {cli} list. "
-            "Finish current work during a hold. Queue incoming work. No new claims until release. "
+            "During preparation finish existing obligations only. Use next_candidate for verified replies "
+            "and reports. Queue new work. During recovery reconcile first. "
             f"Use {cli} send with JSON stdin for all assignments, feedback, worker reports and review traffic. "
             'Use {"id":"unique-stable-id","to":["lead"],"text":"full message","task":"task",'
             '"kind":"work","stage":"plan"} with exact roles lead, review or work-TASK. '
             "Workers include include_report=true with the delivery to preserve reports/TASK.md. "
             "Supply after as predecessor message IDs where needed. "
             "For review exchanges use kind review, stage plan or final, revision and actual integer reply_to "
-            "for the verdict. Use returned HCOM event numbers for --record-review. "
+            "for the verdict. For answers to existing questions include the original reply_to event "
+            "and matching stage and revision. Use returned HCOM event numbers for --record-review. "
             "Keep originals until stored. Storage is not completion. Only the author can retry ID. "
             "If review transport is queued, wait for the retry notice or retry at the next milestone. "
             "Check for an actual event before recording. Never substitute a notification or repeat an uncertain send. "
@@ -673,10 +798,11 @@ def assignment(folder, session, role, tree, revision, prompt):
     team = context.session_key(folder, session)
     with gate(folder, team) as holds, database(folder) as db:
         phases.guard(folder)
-        if holds:
-            state = context.read(folder / "context/state.json")
-            if any(k in holds and a["role"] == "lead" for k, a in state["agents"].items()):
-                raise ValueError("Lead draining. Leave worker pending until recovery")
+        state = context.read(folder / "context/state.json")
+        leads = [k for k, a in state.get("agents", {}).items() if a["role"] == "lead"]
+        lead = leads[0] if state.get("team") == team and len(leads) == 1 else None
+        if any(k in holds for k in leads):
+            raise ValueError("Lead draining. Leave worker pending until recovery")
         if get(db, "gap"):
             raise ValueError("Reconcile HCOM history before launching workers")
         if db.execute("SELECT 1 FROM deliveries WHERE recipient=? AND transport='launch' AND " + OPEN,
@@ -684,7 +810,7 @@ def assignment(folder, session, role, tree, revision, prompt):
             raise ValueError("Outstanding assignment. Reconcile its evidence before relaunch")
         mid = "task-" + secrets.token_hex(12)
         submit(db, dict(id=mid, text=prompt, task=role[5:], revision=revision, tree=str(tree),
-                        team=team, stage="plan"), "launcher", "launcher", {role: ""})
+                        team=team, stage="plan", lead=lead), "launcher", "launcher", {role: ""})
         db.execute("UPDATE deliveries SET transport='launch' WHERE id=?", (mid,))
         return mid
 
