@@ -351,12 +351,16 @@ def remove_feature(folder, snapshot):
     print(f"Removed {folder}")
 
 
-def projects(local, name, remove):
+def saved_folders(local):
     if local.is_symlink() or (local.exists() and not local.is_dir()):
         sys.exit(f"Unsafe project directory: {local}")
+    return sorted(p for p in local.iterdir() if saved_feature(p)) if local.exists() else []
+
+
+def projects(local, name, remove):
+    folders = saved_folders(local)
     if name:
         return remove_feature(local / name, team_snapshot())
-    folders = sorted(p for p in local.iterdir() if saved_feature(p)) if local.exists() else []
     if not folders:
         print("No saved HCO features in this checkout.")
         return
@@ -374,7 +378,77 @@ def projects(local, name, remove):
         if choice not in {str(i) for i in range(1, len(folders) + 1)}:
             sys.exit("Invalid selection. Nothing removed.")
         return remove_feature(folders[int(choice) - 1], snapshot)
-    print("Use hco NAME to open a feature or hco --remove to choose one to delete.")
+    print("Use hco NAME to open a feature, hco --backlog for deferred proposals or hco --remove to choose one to delete.")
+
+
+def private_feature(folder):
+    root = folder.parent.parent
+    return (not folder.parent.is_symlink() and saved_feature(folder) and ignored(root, folder)
+            and not output("git", "-C", root, "ls-files", "--", folder))
+
+
+def backlog(local):
+    """Browse deferred proposals without initializing, adopting or waking teams."""
+    rows = {}
+    lines = ["Deferred proposals in this checkout"]
+    for folder in saved_folders(local):
+        try:
+            phases.require(private_feature(folder), "Not private")
+            p = phases.read(folder)
+            if not p:
+                lines.append(f"{folder.name} · No phase record. Check hco {folder.name} --phase-status")
+                continue
+            pending = [(key, item) for key, item in p["proposals"].items() if "child" not in item]
+            for _, item in pending:
+                if "reservation" in item:
+                    identifier(item["reservation"]["child"])
+        except ctx.ERRORS + (argparse.ArgumentTypeError,):
+            print(f"Warning: skipped {folder.name}. Check phase record and Git exclusions.", file=sys.stderr)
+            continue
+        if not pending:
+            continue
+        lines.extend([f"{folder.name} · {p['state']}", "  Row  ID   Priority  Title"])
+        for key, item in sorted(pending, key=lambda pair: (len(pair[0]), pair[0])):
+            number = str(len(rows) + 1)
+            rows[number] = folder, p, key
+            priority = " ".join(item["priority"].split())
+            title = " ".join(item["title"].split())
+            flags = "ALERT " if item.get("alert") else ""
+            if "reservation" in item:
+                flags += f"Retry {item['reservation']['child']} · "
+            lines.append(f"  {number:>3}  {key:<4} {priority:<9} {flags}{title}")
+    if not rows:
+        print(*lines, "No deferred proposals found.", sep="\n")
+        return
+    while True:
+        print(*lines, sep="\n")
+        if not (sys.stdin.isatty() and sys.stdout.isatty()) or os.environ.get("HCOM_PROCESS_ID"):
+            return
+        try:
+            choice = input("Row number for details (Enter exits): ").strip()
+            if not choice:
+                return
+            if choice not in rows:
+                print("Choose a row number from the list.")
+                continue
+            folder, p, key = rows[choice]
+            print(f"{folder.name} · {key}")
+            print(phases.render(p, key))
+            if p["state"] != phases.CLOSED:
+                print("Available for planning once the phase is closed.")
+                continue
+            retry = p["proposals"][key].get("reservation")
+            if retry:
+                if input(f"Retry {retry['child']}? (y to retry, Enter returns to list): ").strip().lower() not in ("y", "yes"):
+                    continue
+                child = retry["child"]
+            else:
+                child = input("New feature name for planning only (Enter returns to list): ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            return
+        if child:
+            return start_proposal(folder, key, identifier(child), expected=p)
 
 
 def worker_limit(folder, requested=None):
@@ -1383,6 +1457,33 @@ def phase_snapshot(folder, session):
             feature_state(folder, team_snapshot()), configured)
 
 
+def start_proposal(folder, key, child, *, expected=None):
+    session = session_name(folder.parent.parent, folder.name)
+    phases.require(private_feature(folder), "Expected a complete, private, Git-ignored feature")
+    initial = phase_snapshot(folder, session)
+    p, target, _, _ = initial
+    phases.require(expected is None or p == expected, "Proposals changed. Refresh with hco --backlog.")
+    item = phases.proposal(p, key)
+    phases.require(p["state"] == phases.CLOSED, "Close this phase first")
+    if item.get("child") == child:
+        dest = folder.parent / child
+        phases.require(saved_feature(dest) and (phases.read(dest) or {}).get("origin", {}).get("id") == key,
+                       "The linked feature is missing or changed. Inspect its history before continuing.")
+        print("Already linked to", child)
+        return
+    phases.require("child" not in item, "Proposal already linked")
+    if expected is None:
+        print(phases.render(p, key))
+    phases.confirm(f"{folder.name}: Prepare {child} for planning only from {p['target']['final']} "
+                   f"at current commit {target['base']}?")
+    with directory_lock(folder.parent), directory_lock(folder):
+        phases.require(private_feature(folder) and phase_snapshot(folder, session) == initial,
+                       "Phase, team or checkout changed. Inspect and retry.")
+        phases.promote(folder, p, key, child, initialize, inbox.configure)
+        phases.publish(folder, p)
+    print(f"Prepared hco {child}. Ask the new lead to plan the selected proposal.")
+
+
 def phase_command_main(folder, session, args):
     if args.proposals is not None:
         p = phases.read(folder)
@@ -1428,20 +1529,7 @@ def phase_command_main(folder, session, args):
         prompt += " after reconciling drafts, outstanding work and local instructions?"
     else:
         phases.require(p, "Adopt phase tracking first")
-        if args.start_proposal is not None:
-            item = phases.proposal(p, args.start_proposal)
-            phases.require(p["state"] == phases.CLOSED, "Close this phase first")
-            if item.get("child") == args.child:
-                dest = folder.parent / args.child
-                phases.require(saved_feature(dest) and (phases.read(dest) or {}).get("origin", {}).get("id") == args.start_proposal,
-                               "The linked feature is missing or changed. Inspect its history before continuing.")
-                print("Already linked to", args.child)
-                return
-            phases.require("child" not in item, "Proposal already linked")
-            print(phases.render(p, args.start_proposal))
-            prompt = (f"Prepare {args.child} for planning only from {p['target']['final']} "
-                      f"at current commit {target['base']}?")
-        elif args.resume_phase is not None:
+        if args.resume_phase is not None:
             phases.require(p["state"] == phases.CLOSING and args.resume_phase.strip(),
                            "Only correct a pending handoff, with a reason")
             prompt = f"Resume original scope for correction only, keeping counts? {args.resume_phase}"
@@ -1454,11 +1542,6 @@ def phase_command_main(folder, session, args):
     with directory_lock(folder.parent), directory_lock(folder):
         phases.require(saved_feature(folder) and phase_snapshot(folder, session) == initial,
                        "Phase, team or checkout changed. Inspect and retry.")
-        if args.start_proposal is not None:
-            phases.promote(folder, p, args.start_proposal, args.child, initialize, inbox.configure)
-            phases.publish(folder, p)
-            print(f"Prepared hco {args.child}. Ask the new lead to plan the selected proposal.")
-            return
         with inbox.gate(folder, None):
             if args.resume_phase is not None:
                 p.setdefault("corrections", []).append(dict(reason=args.resume_phase, time=phases.now(),
@@ -1550,6 +1633,7 @@ def main():
     mode.add_argument("--install", metavar="REPO", type=Path, help="install in a Git checkout, preserving local templates")
     mode.add_argument("--init", action="store_true", help="create files only")
     mode.add_argument("-l", "--list", action="store_true", help="list saved features, or open windows for a named feature")
+    mode.add_argument("--backlog", action="store_true", help="browse deferred proposals across this checkout")
     mode.add_argument("--projects", action="store_true", help="list saved features in this checkout")
     mode.add_argument("--stop", action="store_true", help="exit a named team with zero workers, keeping saved history")
     parser.add_argument("--dry-run", action="store_true", help="inspect shutdown readiness with --stop, without exiting")
@@ -1640,7 +1724,10 @@ def main():
         bootstrap(root)
         print(root / ".hcom-local")
         return
-    manage = args.remove or args.projects or (args.list and not args.project)
+    if args.backlog and (args.project or args.config or args.prior or select_panel or args.coordination
+                         or setting_context or setting_reviews or args.max_workers is not None):
+        parser.error("use --backlog alone")
+    manage = args.backlog or args.remove or args.projects or (args.list and not args.project)
     if manage:
         if args.goal is not None or setting_reviews or args.max_workers is not None or (args.projects and args.project):
             parser.error("use --projects alone or --remove with an optional feature name")
@@ -1660,6 +1747,8 @@ def main():
         if root.resolve() != root or repository(root) != root:
             parser.error("invalid context checkout")
     local = root / ".hcom-local"
+    if args.backlog:
+        return backlog(local)
     if manage:
         return projects(local, args.project, args.remove)
     folder = local / args.project
@@ -1667,8 +1756,9 @@ def main():
     target = "=" + session
     bus = folder / "bus"
     if phase_command:
-        if (local.is_symlink() or not saved_feature(folder) or not ignored(root, folder)
-                or output("git", "-C", root, "ls-files", "--", folder)):
+        if args.start_proposal is not None:
+            return start_proposal(folder, args.start_proposal, args.child)
+        if not private_feature(folder):
             parser.error("Phase commands require a complete, private, Git-ignored feature")
         return phase_command_main(folder, session, args)
     if args.stop:

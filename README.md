@@ -252,6 +252,7 @@ A new feature can take coordination from the profile. Changing an existing featu
 | `hco demo --extend-review final 2` | Allow two extra rounds in the current final review |
 | `hco demo -P earlier` | [Brief the lead from an earlier feature](#bring-in-history-from-earlier-features) |
 | `hco demo --phase-status` | Inspect [phase closure](#phase-closure) and outstanding work |
+| [`hco --backlog`](#browse-deferred-proposals) | Browse open proposals across this checkout and optionally prepare a linked feature |
 | `hco demo --proposals [P1]` | Read all deferred ideas or one proposal, even after shutdown |
 | `hco demo --start-proposal P1 --as demo-p2` | Prepare a linked planning feature after confirmation |
 | `hco demo --reviews` | Refresh the review index and print its path |
@@ -393,12 +394,38 @@ two fresh high readings → one request → test running → defer
 
 One background Python process per enabled feature survives detachment, uses no worker slot or extra tmux window and exits when its team stops. Reopen the feature to restart a stopped monitor. Private settings, bounded status history and per-session notes live under `.hcom-local/demo/context/`. Keep secrets out of notes. See the [design and safety limits](docs/context-compaction-plan.md).
 
+## Browse deferred proposals
+
+**TL;DR** Run `hco --backlog` from anywhere in the checkout. Pick a row by title to read the full proposal, including the recommendation, verification steps and saved answers. You can do this with every team stopped.
+
+Example output from two features
+
+```text
+Deferred proposals in this checkout
+export · CLOSED
+  Row  ID   Priority  Title
+    1  P2   high      Preserve column order
+    2  P3   low       Add a spreadsheet example
+import · ACTIVE
+  Row  ID   Priority  Title
+    3  P1   medium    Check duplicate headers
+```
+
+1. Enter **1** to inspect `export` proposal **P2**. Row numbers refer to this list only.
+2. Press Enter to return, or type a fresh feature name such as `column_order` for a closed phase. Press Enter at the confirmation to prepare that one proposal for planning. Ctrl+C cancels. The original review history stays with `export`.
+3. When ready, run `hco column_order` and ask the lead to plan it. Browsing and preparation never launch agents. Press Enter at the row prompt to exit.
+
+The browser reads saved phase records. It shows unlinked proposals, flags safety alerts and offers to retry interrupted starts under the reserved name. ACTIVE and CLOSING items are view-only. See `hco export --proposals` for previously linked items. For older features without a phase record, check `--phase-status` and the saved status notes. Free-form notes aren't automatically converted into proposals.
+
+Pipes, redirected input or output, and HCOM agents get the summary only. For a non-interactive listing in a terminal, use `hco --backlog | cat`.
+
 ## List and remove saved features
 
 **TL;DR** Run `hco -l` from your checkout to see saved features. Use `hco -r` to choose one for permanent removal.
 
 ```bash
 hco -l               # List saved features, including stopped teams
+hco --backlog        # Browse deferred proposals across saved features
 hco -r               # Pick a number, then press Enter twice to confirm
 hco demo --remove    # Skip the picker, then press Enter twice to confirm
 ```
