@@ -893,6 +893,71 @@ def poll(folder, session, team, config, inbox=None):
     return True
 
 
+def completed_workers(folder, team, agents, key, note, jobs):
+    """Prove every stale worker marker from its original assignment and immutable report copy."""
+    import hco_inbox as inbox
+    revision, position = note.get("plan"), note.get("position")
+    if (not revision or type(position) is not int or note.get("team") != team
+            or note.get("role") != "lead" or note.get("session") != key):
+        return ()
+    verified = []
+    with inbox.database(folder, readonly=True) as db:
+        generation = inbox.get(db, "generation")
+        if not generation or inbox.get(db, "gap") or inbox.chair_change(db, team):
+            return ()
+        for name, status in sorted(jobs.items()):
+            if status != "running" or not re.fullmatch(r"worker-[A-Za-z0-9][\w-]{0,62}", name):
+                return ()
+            task = name[len("worker-"):]
+            role = "work-" + task
+            # A reused task name must never inherit an earlier worker's evidence.
+            launch = db.execute("SELECT *" + inbox.JOIN + """
+                WHERE recipient=? AND transport='launch' ORDER BY seq DESC LIMIT 1""", (role,)).fetchone()
+            if (not launch or launch["seq"] > position or launch["state"] != "PROCESSED"
+                    or launch["author"] != "launcher" or launch["generation"] != generation
+                    or not launch["owner"] or not launch["result"]):
+                return ()
+            origin = json.loads(launch["body"])
+            if (origin.get("team") != team or origin.get("lead") != key or origin.get("task") != task
+                    or origin.get("revision") != revision or origin.get("stage") != "plan"):
+                return ()
+            worker = launch["owner"]
+            if not re.fullmatch(r"[A-Za-z0-9_-]+", worker):
+                return ()
+            if role in agents and (agents[role][0] != worker or agents[role][1].get("status") != "listening"):
+                return ()
+            worker_note = read(folder / "context" / (worker + ".json"))
+            if any(v != "recorded" for v in worker_note.get("jobs", {}).values()):
+                return ()
+            row = db.execute("SELECT *" + inbox.JOIN + """
+                WHERE author=? AND recipient='lead' AND seq>? AND json_type(body,'$.report')='object'
+                ORDER BY seq DESC LIMIT 1""", (worker, launch["seq"])).fetchone()
+            if (not row or row["owner"] != key or row["generation"] != generation
+                    or row["transport"] not in ("queued", "reminded", "routed")
+                    or row["state"] not in ("SAVED", "DELIVERED", "ACKNOWLEDGED", "PROCESSING", "PROCESSED")):
+                return ()
+            body = json.loads(row["body"])
+            report = body["report"]
+            text = report.get("text")
+            if (body.get("revision") != revision or body.get("stage") != "plan"
+                    or body.get("task", task) != task or report.get("path") != f"reports/{task}.md"
+                    or not isinstance(text, str) or not text.strip()):
+                return ()
+            raw = text.encode()
+            if hashlib.sha256(raw).hexdigest() != report.get("sha256"):
+                return ()
+            path = folder / "reports" / (task + ".md")
+            try:
+                if (path.parent.is_symlink() or path.is_symlink() or not path.is_file()
+                        or path.stat().st_nlink != 1 or path.stat().st_size != len(raw)
+                        or path.read_bytes() != raw):
+                    return ()
+            except OSError:
+                return ()
+            verified.append(task)
+    return tuple(verified)
+
+
 def watch_snapshot(folder, team, agents, managed, state, policy, waits=None, tracking=None):
     """Read durable obligations under the context lock, never infer them from prose."""
     import hco_phase
@@ -944,7 +1009,16 @@ def watch_snapshot(folder, team, agents, managed, state, policy, waits=None, tra
         task = tasks[role]
         task["key"] = key
         task["milestone"] = milestone
-        if jobs:
+        # Only an advisory recovery reminder may pass a stale lead checkpoint.
+        # Never edit the job list or unlock the inbox on the lead's behalf.
+        workers = ()
+        if jobs and managed and role == "lead" and entry.get("phase") == "recover":
+            workers = completed_workers(folder, team, agents, key, note, jobs)
+            if workers:
+                task.update(workers=workers, stage="plan", revision=note["plan"],
+                            label="verify completed worker reports against checkpoint (" + ", ".join(workers) + ")",
+                            delay=0)
+        if jobs and not workers:
             task["protected"] = "job or analysis outstanding"
         elif agent.get("status") != "listening":
             task["protected"] = "agent not idle"
@@ -1095,6 +1169,11 @@ def watchdog(folder, session, team, agents, *, managed, mode="automatic"):
         if task.get("preparation"):
             instruction = ("Keep new assignments queued. Verify existing obligations and background jobs. "
                            "Only when settled, save the checkpoint with --context-agent ready. Do not compact.")
+        elif task.get("workers"):
+            instruction = (f"Keep any operator hold in force. Inspect hco {folder.name} --inbox list and the saved "
+                           "reports. Independently verify actual jobs, results and unfinished analysis. Only if "
+                           "settled, record the job outcomes, acknowledge --context-agent recovered with the current "
+                           "recovery ID and reconcile the existing reports. No dispatch, integration or new review.")
         elif command == "--context-agent show":
             instruction = ("Restore your checkpoint, reconcile jobs and messages, then acknowledge with "
                            "--context-agent recovered using the current recovery ID if required. Recheck pending work.")

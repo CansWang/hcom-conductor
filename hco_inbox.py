@@ -286,6 +286,12 @@ def submit(db, data, sender, key, owners):
     return True
 
 
+def chair_change(db, team):
+    """An unfinished operator handoff belongs only to the original live team."""
+    record = json.loads(get(db, "review/failover", "null"))
+    return record if record and record["team"] == team else None
+
+
 def held(folder, team):
     path = folder / "context"
     if not path.exists() or context.settings(path, team)["mode"] not in ("assist", "auto"):
