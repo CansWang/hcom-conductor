@@ -1716,6 +1716,36 @@ def stop_snapshot(folder, session):
     return team, panes, identities, issues
 
 
+def agy_exit_prompt(pane):
+    """Only match the live footer below an empty prompt, never a line in a reply."""
+    try:
+        lines = ctx.run("tmux", "capture-pane", "-p", "-t", pane).splitlines()
+    except sp.CalledProcessError:
+        # A one-key client may already have exited. Let the caller verify removal.
+        return False
+    return (len(lines) >= 3 and lines[-3].strip() == ">"
+            and re.fullmatch(r"─+", lines[-2].strip()) is not None
+            and re.fullmatch(r"press ctrl\+d again to exit(?:\s{2,}.*)?",
+                             lines[-1].strip(), re.IGNORECASE) is not None)
+
+
+def confirm_agy_exit(folder, session, team, role, identity, *, replacing=False, yolo=None):
+    """Confirm only the same Antigravity client. The caller consumes this once."""
+    key, pane, pid = identity
+    if not agy_exit_prompt(pane):
+        return False
+    agents = inbox.roster(session, starting=True)
+    live_key, agent = agents.get(role, (None, {}))
+    panel.require(live_key == key and agent.get("tool") == "antigravity"
+                  and ctx.session_key(folder, session) == team
+                  and stop_panes(session, replacing=replacing, yolo=yolo).get(role) == (pane, pid),
+                  "Antigravity reviewer changed during exit. Inspect manually.")
+    if not agy_exit_prompt(pane):
+        return False
+    ctx.run("tmux", "send-keys", "-t", pane, "C-d")
+    return True
+
+
 def stop_feature(folder, session, dry_run):
     """Stop the clients using their own quit shortcuts, retaining the feature."""
     if folder.parent.is_symlink() or not saved_feature(folder):
@@ -1760,11 +1790,12 @@ def stop_feature(folder, session, dry_run):
             if (now != team or current != panes or roster != agents or warnings != issues
                     or stop_panes(session) != panes):
                 sys.exit("Team or activity changed. Shutdown halted. Check --stop --dry-run.")
-            pane, _ = panes.pop(role)
-            agents.pop(role, None)
+            pane, pid = panes.pop(role)
+            key = agents.pop(role, None)
             issues.pop(role, None)
             # Never submit terminal text or force-kill a client that refuses to exit.
-            keys = ["C-d"] if role == "dashboard" or roles.get(role) == "agy" else ["C-d", "C-d"]
+            awaiting_confirmation = roles.get(role) == "agy"
+            keys = ["C-d"] if role == "dashboard" or awaiting_confirmation else ["C-d", "C-d"]
             print(f"Requesting exit of {role}...", flush=True)
             ctx.run("tmux", "send-keys", "-t", pane, *keys)
             deadline = time.monotonic() + 15
@@ -1779,6 +1810,8 @@ def stop_feature(folder, session, dry_run):
                     break
                 if time.monotonic() >= deadline:
                     sys.exit(f"{role} did not exit. Inspect the remaining windows and exit manually.")
+                if awaiting_confirmation and confirm_agy_exit(folder, session, team, role, (key, pane, pid)):
+                    awaiting_confirmation = False
                 time.sleep(.1)
 
 

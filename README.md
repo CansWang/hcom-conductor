@@ -363,7 +363,9 @@ hco -l
 
 1. Save the team's progress and worker reports. Shut down any remaining workers in their own clients. Clear or save unsent input. The dry run reports activity and warnings without requesting exits.
 2. With zero workers and idle agents, `--stop` proceeds immediately. Active or uncertain clients, unread or held messages, unfinished managed deliveries, pending recovery and unrecorded jobs trigger a warning. Check the feature name, then **press Enter once** to stop or **Ctrl+C** to cancel. Typed text or closed input also cancels.
-3. HCO checks the team again under the worker launch lock. It requests native exits (Ctrl+D twice for each coding client, once for the dashboard) in reviewer, lead, dashboard order. The background monitor exits when the team ends. The saved feature, messages, reports and review history remain available. Repeating `--stop` on a stopped team is harmless.
+3. HCO checks the team again under the worker launch lock. It asks reviewers to exit first, then the lead, then the dashboard. Claude and Codex receive Ctrl+D twice and the dashboard receives it once. Antigravity receives one Ctrl+D. If its empty prompt asks for another, HCO verifies the same reviewer and pane before sending the second Ctrl+D.
+
+The background monitor exits when the team ends. The saved feature, messages, reports and review history remain available. Repeating `--stop` on a stopped team is harmless.
 
 HCO cannot see every detached job or prevent a person typing at the same instant. Avoid using the panes during shutdown. Unverified identities, extra or shared panes, unsent text and worker presence block shutdown. If activity changes or a client does not exit within 15 seconds, HCO halts without force-killing anything. Some windows may already have closed. Inspect the rest with `hco demo -l` and exit manually if needed. Use `hco demo` later to start a fresh team. [Removal](#list-and-remove-saved-features) deletes saved state.
 
