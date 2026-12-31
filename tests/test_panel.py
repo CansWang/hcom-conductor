@@ -69,8 +69,13 @@ class Panel(unittest.TestCase):
             'if [ "$1" = --version ]; then\n'
             '  if [ -f "$HOME/downgrade" ]; then echo 1.5.30; else echo "${AGY_TEST_VERSION-1.5.31}"; fi\n'
             '  exit 0\nfi\n'
+            'if [ "$1" = usage ]; then [ "$2" = --json ] || exit 2; cat "$HOME/quota"; exit $?; fi\n'
             'echo "--model --dangerously-skip-permissions"\necho "gemini-4-neon-xhigh Neon"\n'
         )
+        (self.base / "quota").write_text(json.dumps({
+            "status": "SUCCESS", "command": {"name": "usage", "data": {"groups": [
+                {"buckets": [{"id": "gemini-weekly", "window": "weekly", "remaining_fraction": 1}]}
+            ]}}}))
         (tools / "agy").chmod(0o700)
         (tools / "curl").write_text('''#!/usr/bin/env python3
 import json, os, sys
@@ -397,7 +402,7 @@ sys.stdout.write("200")
         with self.assertRaisesRegex(AssertionError, "WARNING: refusing to launch agy.*1.5.30"):
             self.attach(self.repo, "--no-yolo")
         self.assertEqual((self.base / "agy-calls").read_text().splitlines(),
-                         ["--version", "--help", "models", "--version"])
+                         ["--version", "usage", "--help", "models", "--version"])
         self.assertFalse((self.base / "calls").exists())
         self.assertFalse((self.folder / "launch.json").exists())
 

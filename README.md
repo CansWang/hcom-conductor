@@ -124,11 +124,21 @@ The chair coordinates the three existing reviewers, including its own investigat
 
 If the version differs, HCO shows both versions and stops. Run `agy update` if behind, then check `agy --version` and retry. If GitHub is unreachable, rate-limited or returns unverifiable release details, HCO stops without using a cached result. Retry later or explicitly select a team without Gemini. Reattaching, listing and stopping a running team require no release lookup. HCO never updates clients automatically.
 
+**Weekly quota.** After the version check, each fresh launch requesting `agy` reads `agy usage --json` once. HCO uses the remaining fraction of `gemini-weekly` only. The five-hour limit and other models' weekly limits do not affect this choice.
+
+| Gemini weekly quota left | Startup decision |
+| --- | --- |
+| 20% or more | Keep the requested chair, reviewers and model settings. |
+| Less than 20% | Skip Gemini. Use one independent Claude Opus 5.5 chair with `xhigh` effort. Keep Codex if requested. |
+| Missing, ambiguous or unreadable | Stop before starting the team. Check `agy usage --json` or select reviewers without Gemini. |
+
+For example, at 19% the usual three-reviewer panel becomes Claude and Codex. Even on a custom roster, the fallback replaces the chair and overrides the Claude reviewer model for that run. HCO stops if the exact Claude model or effort is unavailable. The lead, workers and team file stay unchanged. The permission prompt shows the effective roster. Check it later with `hco demo -l`. Reattaching or replacing a reviewer keeps the saved team selection. HCO does not poll quota during a running review.
+
 > **Disk-write warning.** HCO also enforces a hard minimum of **1.5.31**. Older builds could repeatedly rewrite a growing background task log, causing excessive writes and accelerated solid-state drive (SSD) wear. Save work and restart old clients after updating. This launch check cannot change an already running process or guarantee future releases are free of defects. See [Google's fix information](https://discuss.ai.google.dev/t/bug-severe-ssd-write-amplification-background-task-logs-task-log-truncated-via-o-trunc-and-rewritten-in-full-every-second-agy-1-5-30-language-server-2-40-0/213749) and [the original report](https://github.com/google-antigravity/antigravity-cli/issues/1641).
 
 After checking the version, use `agy models` to find an available direct model and `hcom agy --help` to check HCOM support. HCO checks the adapter, required flags and requested model before starting the team. If a prerequisite fails, it stops without silently choosing a different model.
 
-Choose one of these examples for a fresh feature. The first reviewer listed chairs the panel and also tests the work. The Claude reviewer has a separate session from the Claude lead.
+Choose one of these examples for a fresh feature. The first reviewer listed is the requested chair. The chair also tests the work. The Claude reviewer has a separate session from the Claude lead.
 
 ```bash
 hco demo --panel                              # Gemini chair, Codex, independent Claude

@@ -18,6 +18,7 @@ import hco_phase as phases
 
 CLIENTS = ("agy", "codex", "claude")
 NEON = "gemini-4-neon-xhigh"
+GEMINI_WEEKLY_MIN = 0.20
 MIN_AGY = (1, 5, 31)  # First CLI fix for full task-log rewrites (antigravity-cli#1641).
 AGY_REPO = "google-antigravity/antigravity-cli"
 AGY_LATEST = f"https://api.github.com/repos/{AGY_REPO}/releases/latest"
@@ -452,12 +453,70 @@ def latest_agy():
     return tuple(map(int, match.groups()))
 
 
-def preflight(config, yolo, *, replacement=False):
+def current_agy():
+    identity, installed = verify_agy()
+    latest = latest_agy()
+    if installed != latest:
+        refuse_agy(f"Installed {'.'.join(map(str, installed))}, latest stable {'.'.join(map(str, latest))}.")
+    if agy_identity() != identity:
+        refuse_agy("Executable changed during the release lookup.")
+    return identity, installed
+
+
+def weekly_remaining(identity):
+    """Read exactly one Gemini weekly bucket. Never print account data or raw CLI errors."""
+    try:
+        raw = sp.check_output([identity[0], "usage", "--json"], stdin=sp.DEVNULL,
+                              stderr=sp.DEVNULL, timeout=12)
+        reply = json.loads(raw)
+        command = reply["command"]
+        if reply["status"] != "SUCCESS" or command["name"] != "usage":
+            raise ValueError
+        groups = command["data"]["groups"]
+        if not isinstance(groups, list) or any(not isinstance(g["buckets"], list) for g in groups):
+            raise ValueError
+        bucket, = [b for g in groups for b in g["buckets"] if b["id"] == "gemini-weekly"]
+        fraction = bucket["remaining_fraction"]
+        if bucket["window"] != "weekly" or type(fraction) not in (int, float) or not 0 <= fraction <= 1:
+            raise ValueError
+    except (OSError, sp.SubprocessError, KeyError, TypeError, ValueError, RecursionError):
+        raise ValueError("WARNING: cannot verify remaining weekly Gemini quota. Check 'agy usage --json' "
+                         "or choose reviewers without agy. Refusing launch.") from None
+    if agy_identity() != identity:
+        refuse_agy("Executable changed during the quota check.")
+    return fraction
+
+
+def fresh_launch(config, args):
+    """Resolve the effective panel before confirming permissions or freezing role models."""
+    check = None
     if "agy" in config["names"]:
-        identity, installed = verify_agy()
-        latest = latest_agy()
-        if installed != latest:
-            refuse_agy(f"Installed {'.'.join(map(str, installed))}, latest stable {'.'.join(map(str, latest))}.")
+        check = current_agy()
+        remaining = weekly_remaining(check[0])
+        if remaining < GEMINI_WEEKLY_MIN:
+            # Do not mutate the original profile used for the launch-time consistency check.
+            config["names"] = ["claude"] + (["codex"] if "codex" in config["names"] else [])
+            config["model"] = None
+            config["models"] = dict(config["models"], review_claude=dict(
+                family="opus", version="5.5", effort="xhigh"))
+            config["models"].pop("review_agy", None)
+            sources = config["sources"] = dict(config["sources"])
+            sources.pop("models.review_agy", None)
+            sources.pop("model", None)
+            sources["review"] = sources["models.review_claude"] = "weekly quota"
+            print("WARNING: Gemini weekly quota below 20%. Skipping agy for this launch. "
+                  "Chair: Claude Opus 5.5 (xhigh).", file=sys.stderr, flush=True)
+            check = None
+    yolo = permissions(config, args)
+    preflight(config, yolo, checked=check)
+    return yolo, check
+
+
+def preflight(config, yolo, *, replacement=False, checked=None):
+    if "agy" in config["names"]:
+        identity, installed = checked or current_agy()
+        if agy_identity() != identity:
+            refuse_agy("Executable changed before model lookup.")
     for name in config["names"]:
         require(shutil.which(name), f"Missing reviewer executable: {name}")
     roles = ["review_" + client for client in config["names"]]

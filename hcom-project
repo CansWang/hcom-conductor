@@ -2289,8 +2289,7 @@ def main():
             ctx.check_file(folder / "launch.json")
         if config["names"] != ["codex"] and config["options"].get("coordination") == "legacy":
             parser.error("Review panels require managed coordination")
-        yolo = panel.permissions(config, args)
-        agy_check = panel.preflight(config, yolo)
+        yolo, agy_check = panel.fresh_launch(config, args)
     else:
         config = panel.live(session) if active else dict(names=["codex"], model=None, sources={})
         yolo = team_mode(target, bus) if active else False
@@ -2424,6 +2423,8 @@ def main():
                 print("Launch profile:", " + ".join(config["files"]))
             if is_panel or config["sources"]:
                 print("Reviewers (chair first):", ", ".join(config["names"]), config["model"] or "")
+                if config["sources"].get("review") == "weekly quota":
+                    print("Chair selected at launch because Gemini weekly quota was below 20%.")
                 overrides = [key for key, source in config["sources"].items() if source == "command"]
                 if overrides:
                     print("Launch overrides:", ", ".join(overrides))

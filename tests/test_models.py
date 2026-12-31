@@ -36,7 +36,7 @@ effort="xhigh"
 """
 
 
-def catalogs(case, *, upgrade=False, retired=False):
+def catalogs(case, *, upgrade=False, retired=False, opus55=None):
     for name in ("claude", "codex"):
         tool = case.base / "bin" / name
         tool.unlink()
@@ -46,6 +46,8 @@ def catalogs(case, *, upgrade=False, retired=False):
                 ids.append("claude-sonnet-5-7")
             models = [dict(resolvedModel=model, supportedEffortLevels=["medium", "high", "xhigh"])
                       for model in ids]
+            if opus55 is not None:
+                models.append(dict(resolvedModel="claude-opus-5-5", supportedEffortLevels=opus55))
             reply = dict(type="control_response", response=dict(request_id="hco", response=dict(models=models)))
             query = 'assert json.loads(input())["request"]["subtype"] == "initialize"'
         else:
