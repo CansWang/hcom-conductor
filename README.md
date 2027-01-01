@@ -1,6 +1,6 @@
 # HCOM Conductor
 
-**TL;DR** HCOM Conductor (`hco`) is a command-line tool that gives each feature in your Git repository its own team of coding agents. Claude Code leads the work, Codex or a [review panel](#review-panels-and-saved-teams) reviews the plan and the result, and fresh Claude Code workers handle individual tasks.
+**TL;DR** HCOM Conductor (`hco`) is a command-line tool that gives each feature in your Git repository its own team of coding agents. Choose [providers by role](#choose-providers-by-role) for the lead, independent review seats and workers. By default Claude Code leads and handles implementation while Codex reviews.
 
 Run `hco demo` to open a team that waits for your first task. You can talk to any agent directly. [HCOM](https://github.com/aannoo/hcom) carries messages between agents, and **tmux** keeps their terminal windows running when you disconnect.
 
@@ -9,11 +9,11 @@ Run `hco demo` to open a team that waits for your first task. You can talk to an
 ```mermaid
 sequenceDiagram
     accTitle: From a feature request to a reviewed change
-    accDescr: The Claude Code lead asks the reviewer or panel to critique the plan, escalates blocked plans to the user, assigns authorized tasks to Claude workers, integrates their changes, and reviews the result independently with the same reviewers before reporting back to you.
+    accDescr: The implementation lead asks the reviewer or panel to critique the plan, escalates blocked plans to the user, assigns authorized tasks to workers, integrates their changes, and reviews the result independently with the same reviewers before reporting back to you.
     actor U as You
-    participant L as Claude Code lead
+    participant L as Implementation lead
     participant C as Reviewer or panel
-    participant W as Claude workers
+    participant W as Workers
     U->>L: Give a task
     L->>C: Share the plan
     C-->>L: Critique or approve
@@ -43,9 +43,9 @@ The lead and the assigned reviewers inspect the integrated changes independently
 hco demo
 ```
 
-`demo` is a feature name you choose. A fresh team **waits for your instructions**. You land in the Claude Code lead’s window. The default team has a Codex reviewer and the HCOM dashboard in separate windows. A configured panel adds one window per reviewer in place of the single reviewer.
+`demo` is a feature name you choose. A fresh team **waits for your instructions**. You land in the lead’s window. The default team has a Codex reviewer and the HCOM dashboard in separate windows. A configured panel adds one window per reviewer in place of the single reviewer.
 
-For a first task, type this in Claude Code.
+For a first task, type this in the lead window.
 
 > Find the test commands for this repository. Ask Codex to verify them, then tell me how to run one test. Don’t run tests or edit project files.
 
@@ -89,6 +89,71 @@ The private copies include the plan and status, phase and proposal records when 
 
 HCO stages up to 2,048 source documents totaling 32 MiB. It rejects linked documents and verifies copies against saved checksums at fresh launch. Owner-only read permissions help prevent accidental edits. A process with your account's privileges can still change permissions or access the original checkout. The briefing is an agent instruction, not a filesystem sandbox. Use [proposal promotion](#phase-closure) when you want to start one specific deferred item.
 
+## Choose providers by role
+
+**TL;DR** A provider is a coding client (`claude`, `codex` or `agy`). Choose the lead, default worker and review seats independently. A seat is one session with one vote. The chair counts as a seat. The number of entries sets panel size.
+
+```bash
+# Codex leads and handles work. Gemini chairs, with Codex as the second reviewer.
+# Below 20% weekly quota, the chair switches to another independent Codex session.
+hco demo --lead codex --workers codex --reviewers agy,codex \
+  --seat-fallback R1 20 codex gpt-astra 6.3 high
+
+# Claude leads, Codex handles most work, Claude takes the exact task ID Docs.
+hco docs-demo --lead claude --workers codex --task-worker Docs claude --reviewers codex,claude
+
+# Three independent Codex seats, with a specific model for the last one.
+hco triple --lead codex --workers codex --reviewers codex,codex,codex \
+  --role-model R3 gpt-astra 6.2 high
+```
+
+Save this two-provider example in the private, Git-ignored `.hcom-local/team.toml` with mode `600`. Run `hco demo` to launch or `hco demo -l` to inspect the assignments.
+
+```toml
+version = 1
+
+[lead]
+provider = "codex"
+model = "gpt-astra"
+version = "latest"
+effort = "high"
+
+[workers]
+provider = "codex"
+max = 2
+
+[workers.tasks.Docs]
+provider = "agy"
+
+[review]
+chair = "R1"
+
+[[review.seats]]
+id = "R1"
+provider = "agy"
+model = "gemini-neon"
+version = "4"
+effort = "xhigh"
+
+[[review.seats]]
+id = "R2"
+provider = "codex"
+
+[review.fallback.R1]
+remaining_below = 20
+provider = "codex"
+model = "gpt-astra"
+version = "6.3"
+effort = "high"
+```
+
+- Choose one review format. Existing `review.reviewers` cards use distinct provider names. For repeated providers in TOML, give every `[[review.seats]]` entry a unique ID, such as `R1` or `Tests`. Choose the chair by ID or leave it as the first seat. Use exact window names from `-l` to view or replace reviewers.
+- `--reviewers` replaces the saved roster and seat-specific rules for one launch. The first entry chairs and positional IDs are `R1`, `R2`, and so on. `--panel` selects the standard three. Without a review selection HCO retains the original single Codex reviewer.
+- Set all three model fields together or omit them. `model` is the family. A pin of `latest` resolves at team start. Unpinned Claude and Codex roles use client defaults. Antigravity defaults to Gemini Neon. Check model availability before using example pins. Changing providers discards an incompatible inherited pin.
+- A feature-level `[workers]` table replaces the pool and task map. At launch `--workers` sets the pool default and `--task-worker TASK PROVIDER` overrides a specific task. Use `--role-model worker_Docs gemini-neon 4 xhigh` for a declared Docs override. The lead still runs `--worker Docs WORKTREE` after plan clearance. The launcher reads the frozen task mapping, even if the file has changed.
+- For named seats the weekly rule replaces only the affected Gemini seat. Its chair or peer position stays fixed. The default substitute is Claude Opus 5.5 xhigh below 20%. Specify a Codex fallback if you have no Claude subscription. An explicit rule can use any whole percentage from 0 through 100. At exactly the threshold Gemini stays. Every AGY launch requires a verified current version, including later workers. Weekly review routing does not switch the implementation lead or workers.
+- Reattach without launch overrides. Use a fresh start to change assignments.
+
 ## Review panels and saved teams
 
 **TL;DR** Run `hco demo --panel` for a fresh managed team with Gemini Neon as chair, Codex and a separate Claude reviewer. To make `hco demo` sufficient, save the settings below once. With no settings the single Codex reviewer remains the default.
@@ -124,7 +189,7 @@ The chair coordinates the three existing reviewers, including its own investigat
 
 If the version differs, HCO shows both versions and stops. Run `agy update` if behind, then check `agy --version` and retry. If GitHub is unreachable, rate-limited or returns unverifiable release details, HCO stops without using a cached result. Retry later or explicitly select a team without Gemini. Reattaching, listing and stopping a running team require no release lookup. HCO never updates clients automatically.
 
-**Weekly quota.** After the version check, each fresh launch requesting `agy` reads `agy usage --json` once. HCO uses the remaining fraction of `gemini-weekly` only. The five-hour limit and other models' weekly limits do not affect this choice.
+**Weekly quota for the standard panel and legacy cards.** For per-seat rules see [Choose providers by role](#choose-providers-by-role). After the version check, each fresh launch requesting `agy` reads `agy usage --json` once. HCO uses the remaining fraction of `gemini-weekly` only. The five-hour limit and other models' weekly limits do not affect this choice.
 
 | Gemini weekly quota left | Startup decision |
 | --- | --- |
@@ -336,6 +401,8 @@ curl -fsSL https://raw.githubusercontent.com/CansWang/hcom-conductor/main/instal
 
 This executes the [installer](install.sh) from the main branch. To check without installing, replace `| bash` with `| bash -s -- --check`. To review the script locally first, download it, inspect it and run `bash install.sh --check`.
 
+If you use a different combination of clients, you can run the executable directly from a local checkout, for example `~/hcom-project/hcom-project demo --lead codex --workers codex --reviewers codex` from your target Git repository. The standalone installer still checks for both Claude and Codex. The launcher checks the providers selected for the run.
+
 The installer checks the base dependencies first. Gemini teams also need [Antigravity](#gemini-through-antigravity), checked separately at launch. TOML profiles require Python 3.11+. If any are missing or broken, it stops and suggests fixes. Rerun the command after fixing them. Sign in to Claude Code and Codex separately, then [try your first task](#try-it-in-a-repository).
 
 <details>
@@ -375,7 +442,7 @@ hco -l
 
 1. Save the team's progress and worker reports. Shut down any remaining workers in their own clients. Clear or save unsent input. The dry run reports activity and warnings without requesting exits.
 2. With zero workers and idle agents, `--stop` proceeds immediately. Active or uncertain clients, unread or held messages, unfinished managed deliveries, pending recovery and unrecorded jobs trigger a warning. Check the feature name, then **press Enter once** to stop or **Ctrl+C** to cancel. Typed text or closed input also cancels.
-3. HCO checks the team again under the worker launch lock. It asks reviewers to exit first, then the lead, then the dashboard. Claude and Codex receive Ctrl+D twice and the dashboard receives it once. Antigravity receives one Ctrl+D. If its empty prompt asks for another, HCO verifies the same reviewer and pane before sending the second Ctrl+D.
+3. HCO checks the team again under the worker launch lock. It asks reviewers to exit first, then the lead, then the dashboard. Claude and Codex receive Ctrl+D twice and the dashboard receives it once. Antigravity receives one Ctrl+D. If its empty prompt asks for another, HCO verifies the same agent and pane before sending the second Ctrl+D.
 
 The background monitor exits when the team ends. The saved feature, messages, reports and review history remain available. Repeating `--stop` on a stopped team is harmless.
 
@@ -573,7 +640,7 @@ At the number prompt, press Enter with no selection to cancel. After you select 
 
 **TL;DR** The team shares one `PLAN.md`. The lead can run independent tasks in parallel. Tasks with dependencies wait until their prerequisites are ready.
 
-The lead drafts the plan and asks the assigned reviewer or panel for a critique. After the plan passes review or you [accept outstanding findings](#resolve-a-blocked-plan), and after any separate approvals, the lead can assign each task to a fresh Claude worker in a **Git worktree**, a separate checkout of the same repository. The lead integrates and tests the changes, then the lead and reviewers independently check the same result. On a new feature, the lead then [closes the phase](#phase-closure), reports the outcome and gives you a check to run.
+The lead drafts the plan and asks the assigned reviewer or panel for a critique. After the plan passes review or you [accept outstanding findings](#resolve-a-blocked-plan), and after any separate approvals, the lead can assign each task to a fresh worker in a **Git worktree**, a separate checkout of the same repository. The lead integrates and tests the changes, then the lead and reviewers independently check the same result. On a new feature, the lead then [closes the phase](#phase-closure), reports the outcome and gives you a check to run.
 
 [Limit workers](#limit-parallel-workers) · [Set review rounds](#set-review-rounds) · [Read review history](#read-the-review-history) · [Unattended permissions](#optional-unattended-permissions)
 
@@ -603,7 +670,7 @@ A worker receives the plan path and revision in a fresh session. The launcher ch
 
 ## Limit parallel workers
 
-**TL;DR** The lead can start up to three Claude workers per feature by default. Use `-j N` or `--max-workers N` to choose a lower or higher ceiling. A new feature starts with zero workers.
+**TL;DR** The lead can start up to three workers per feature by default. Use `-j N` or `--max-workers N` to choose a lower or higher ceiling. A new feature starts with zero workers.
 
 ```bash
 hco demo -j 2           # Open or resume with a two-worker cap
@@ -815,7 +882,7 @@ reviews/
 
 Run `hco demo --reviews` to refresh the index, restore missing round pages and print the index path without starting agents. HCO preserves existing round pages. A revised plan marks earlier final rounds as superseded and keeps their original numbers. Older records without full text label the missing sections explicitly.
 
-Each page shows the original request, Codex comments or the confirmed panel critique, the Claude lead's independent assessment, its response to each finding, resolutions and open issues, both verdicts, the reviewed revision and the two HCOM message numbers. Later rounds document follow-up fixes. The records stay in this checkout's Git-ignored feature directory.
+Each page shows the original request, Codex comments or the confirmed panel critique, the lead's independent assessment, its response to each finding, resolutions and open issues, both verdicts, the reviewed revision and the two HCOM message numbers. Later rounds document follow-up fixes. The records stay in this checkout's Git-ignored feature directory.
 
 On single-Codex teams the lead runs `hco demo --record-review` after each exchange. It accepts one JSON object on standard input with `stage` (`plan` or `final`), `revision`, integer HCOM message event IDs `request` and `reply`, verdicts `lead` and `codex` (each `APPROVED` or `CHANGES`), and nonempty text fields `assessment`, `response` and `resolution`. The active lead must record the exchange while the target and team are still current. HCO checks both HCOM events against the assigned lead and Codex session, their recipients, the reply link, the live snapshot and the structured verdict. Managed teams must also have matching inbox receipts. A conflicting verdict or stale target fails before a round is spent.
 

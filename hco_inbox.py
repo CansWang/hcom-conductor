@@ -38,7 +38,7 @@ CREATE TABLE IF NOT EXISTS checkpoints (
     owner TEXT, stamp REAL, checkpoint TEXT, PRIMARY KEY(owner,stamp));
 """
 JOIN = " FROM deliveries JOIN messages USING(id) "
-ROLE = r"(?:lead|review(?:-agy|-claude|-codex)?|work-[A-Za-z0-9][\w-]{0,62})"
+ROLE = r"(?:lead|review(?:-(?:agy|claude|codex)(?:[2-9]|[1-9][0-9]+)?)?|work-[A-Za-z0-9][\w-]{0,62})"
 
 
 def live(target):

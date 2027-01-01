@@ -13,7 +13,7 @@ HCO is HCOM Conductor, the team launcher. HCOM carries messages. A **chair** org
 ![Plan review clears the way for workers. The lead integrates their work, then sends the result to the same panel for final review.](review-pipeline.svg)
 
 1. **Planning.** The lead captures your requirements in `PLAN.md`. Reviewers look for ambiguous requirements, risks, missing checks and infeasible steps. The lead makes its own assessment before reading theirs.
-2. **Implementation.** After the plan clears review and the necessary approvals are in place, the lead assigns independent tasks to fresh Claude workers. Workers return evidence to the lead. The lead integrates the work and tests the combined result.
+2. **Implementation.** After the plan clears review and the necessary approvals are in place, the lead assigns independent tasks to fresh workers. Workers return evidence to the lead. The lead integrates the work and tests the combined result.
 3. **Final review.** The lead sends the panel the exact integrated revision, base commit and test evidence. Reviewers revisit outstanding planning issues and inspect the combined changes. The lead checks the same revision independently. Only after the final gate clears can the lead report completion. Publishing and deployment remain separate decisions.
 
 ## Who joins and when
@@ -51,7 +51,7 @@ review-codex    Codex                           ├── one confirmed critique
 review-claude   Claude Opus 5.6 xhigh  (peer)  ──┘
 ```
 
-The two Claude sessions have separate identities, drafts and votes. Use the exact window name with `--replace-reviewer` to replace only the missing seat. HCO rechecks that seat's original model and effort before replacement. Keep the normal distinct client names in your team file. HCO creates the second Claude session only during fallback.
+The two Claude sessions have separate identities, drafts and votes. Use the exact window name with `--replace-reviewer` to replace only the missing seat. HCO rechecks that seat's original model and effort before replacement. For independent seats on the same provider use a [named seat card](../README.md#choose-providers-by-role) or repeat a provider in the command-line roster. For example, `--reviewers codex,codex,codex` creates `review`, `review-codex` and `review-codex2`. Each owns a separate draft and confirmation. Named seats allow a different quota substitute for each Gemini reviewer. The diagrams show the standard three-seat case.
 
 ## Inside one round
 

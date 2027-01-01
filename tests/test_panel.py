@@ -119,7 +119,7 @@ sys.stdout.write("200")
             if not argv:
                 continue
             tag = argv[argv.index("--tag") + 1]
-            role = {"rcodex": "review-codex", "rclaude": "review-claude", "ragy": "review-agy"}.get(tag, tag)
+            role = re.sub(r"^r(?=codex|claude|agy)", "review-", tag)
             pane = self.cmd("tmux", "display-message", "-p", "-t", session + ":" + role, "#{pane_id}").strip()
             self.roles[role] = dict(
                 name=tag + "-" + tag,

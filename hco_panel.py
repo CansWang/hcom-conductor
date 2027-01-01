@@ -48,18 +48,18 @@ def require(test, message):
 
 
 def seats(names, *, requested=False):
-    # Only the automatic fallback may share a client between chair and peer.
-    # The roles, HCOM tags and panel votes remain distinct.
-    require(
-        isinstance(names, list)
-        and names
-        and all(n in CLIENTS for n in names)
-        and (len(set(names)) == len(names)
-             or (not requested and names[0] == "claude" and "agy" not in names
-                 and len(set(names[1:])) == len(names) - 1)),
-        "Expected distinct reviewers from agy,codex,claude",
-    )
-    return {"review" if i == 0 else "review-" + name: name for i, name in enumerate(names)}
+    # Preserve the original peer window names. Number additional peers of the
+    # same provider separately so no pane, registration or vote can collide.
+    require(isinstance(names, list) and names and all(n in CLIENTS for n in names),
+            "Expected reviewers from agy,codex,claude")
+    if requested:  # legacy card uses a provider name as its chair identifier
+        require(len(set(names)) == len(names), "Use [[review.seats]] for repeated reviewers")
+    result = {"review": names[0]}
+    counts = {}
+    for client in names[1:]:
+        n = counts[client] = counts.get(client, 0) + 1
+        result["review-" + client + (str(n) if n > 1 else "")] = client
+    return result
 
 
 def tag(role):
@@ -71,7 +71,18 @@ MODEL_CLIENTS = {"lead": "claude", "worker": "claude", "review_chair": "claude",
 MODEL_FIELDS = ("family", "version", "effort")
 
 
+def provider(config, role):
+    return config.get("providers", {}).get(role) or MODEL_CLIENTS[role]
+
+
+def worker_key(config, task):
+    key = "worker_" + task
+    return key if key in config.get("providers", {}) else "worker"
+
+
 def reviewer_key(role, client, config):
+    if config.get("seat_keys"):
+        return config["seat_keys"][role]
     if role == "review" and "review_chair" in config.get("models", {}):
         return "review_chair"
     return "review_" + client
@@ -84,14 +95,14 @@ def fallback_models(names):
     return result
 
 
-def validate_spec(role, spec):
-    require(role in MODEL_CLIENTS, f"Unknown model role {role}. Choose from {', '.join(MODEL_CLIENTS)}")
+def validate_spec(role, spec, client=None):
+    require(client in CLIENTS or role in MODEL_CLIENTS, f"Unknown model role {role}. Choose from {', '.join(MODEL_CLIENTS)}")
     require(isinstance(spec, dict) and spec.keys() == set(MODEL_FIELDS)
             and all(isinstance(x, str) for x in spec.values()),
             f"models.{role} needs family, version and effort as strings")
     family, version, effort = (spec[k] for k in MODEL_FIELDS)
     pattern = {"claude": r"[a-z][a-z0-9]*", "codex": r"gpt(?:-[a-z0-9]+)*",
-               "agy": r"gemini(?:-[a-z0-9]+)*"}[MODEL_CLIENTS[role]]
+               "agy": r"gemini(?:-[a-z0-9]+)*"}[client or MODEL_CLIENTS[role]]
     require(re.fullmatch(pattern, family) and len(family) <= 64
             and re.fullmatch(r"latest|[0-9]{1,4}(?:\.[0-9]{1,4}){0,2}", version)
             and re.fullmatch(r"[a-z][a-z0-9]{0,23}", effort),
@@ -159,11 +170,11 @@ def catalog(client):
         raise ValueError(f"WARNING: cannot verify {client} models and effort. Check sign-in and CLI version.") from None
 
 
-def resolve_model(role, spec, choices, frozen=None):
+def resolve_model(role, spec, choices, frozen=None, *, client=None):
     """Match complete catalog IDs. Rechecks of latest must retain the original selection."""
-    validate_spec(role, spec)
+    client = client or MODEL_CLIENTS[role]
+    validate_spec(role, spec, client)
     family, version, effort = (spec[k] for k in MODEL_FIELDS)
-    client = MODEL_CLIENTS[role]
     if client == "claude":
         prefix, suffix, sep = f"claude-{family}-", "", "-"
     else:
@@ -196,11 +207,11 @@ def pin_models(config, roles, agy_models=None):
         spec = config.get("models", {}).get(role)
         if spec is None:
             continue
-        client = MODEL_CLIENTS[role]
+        client = provider(config, role)
         if client not in catalogs:
             catalogs[client] = catalog(client)
-        pins[role] = resolve_model(role, spec, catalogs[client], pins.get(role))
-        if client == "agy":
+        pins[role] = resolve_model(role, spec, catalogs[client], pins.get(role), client=client)
+        if role == "review_agy":
             config["model"] = pins[role]
 
 
@@ -209,9 +220,48 @@ def model_args(config, role):
         return []
     model = config["pins"][role]
     effort = config["models"][role]["effort"]
-    if role == "review_codex":
+    if provider(config, role) == "codex":
         return ["--model", model, "-c", "model_reasoning_effort=" + json.dumps(effort)]
     return ["--model", model, "--effort", effort]
+
+
+def assignment(item, label, extra=()):
+    """Normalize an inline role table, keeping provider and optional model together."""
+    require(isinstance(item, dict) and item.get("provider") in CLIENTS and
+            not item.keys() - {"provider", "model", "family", "version", "effort", *extra},
+            f"{label}: expected provider agy, codex or claude and optional model, version, effort")
+    require("family" not in item or "model" not in item, f"{label}: use model or family once")
+    spec = {("family" if k == "model" else k): v for k, v in item.items()
+            if k not in ("provider", *extra)}
+    if spec:
+        validate_spec(label, spec, item["provider"])
+    return item["provider"], spec
+
+
+def named_review(review):
+    entries = review["seats"]
+    require(isinstance(entries, list) and entries and not review.keys() - {"chair", "seats", "fallback"},
+            "Use a nonempty [[review.seats]] list or review.reviewers")
+    result = {}
+    for item in entries:
+        client, spec = assignment(item, "review.seats", ("id",))
+        key = item.get("id")
+        require(isinstance(key, str) and re.fullmatch("[A-Za-z][A-Za-z0-9_]{0,31}", key)
+                and key not in MODEL_CLIENTS and key not in {"review", "model", "yolo"} and not key.startswith("worker_"),
+                "Expected a unique seat id starting with a letter")
+        require(key not in result, f"Duplicate seat id {key}")
+        result[key] = (client, spec)
+    chair = review.get("chair", next(iter(result)))
+    require(isinstance(chair, str) and chair in result, "chair must be a seat id")
+    return {chair: result[chair], **result}
+
+
+def fallback_rule(item):
+    client, spec = assignment(item, "review.fallback", ("remaining_below",))
+    limit = item.get("remaining_below", 20)
+    require(client != "agy" and type(limit) is int and 0 <= limit <= 100,
+            "AGY fallback requires claude or codex and remaining_below from 0 to 100")
+    return client, spec, limit
 
 
 def settings(path, *, required=False, fingerprints=None):
@@ -243,7 +293,7 @@ def settings(path, *, required=False, fingerprints=None):
             raise ValueError(f"{path}: {error}") from error
     require(type(data.get("version")) is int and data["version"] == 1, f"{path}: expected version = 1")
     unknown = data.keys() - {"version", "yolo", "review", "max_workers", "plan_reviews",
-                            "final_reviews", "coordination", "context", "models"}
+                            "final_reviews", "coordination", "context", "models", "lead", "workers"}
     require(not unknown, f"{path}: unknown settings {unknown}")
     if "yolo" in data:
         require(type(data["yolo"]) is bool, f"{path}: yolo must be true or false")
@@ -265,13 +315,42 @@ def settings(path, *, required=False, fingerprints=None):
             if key in context:
                 require(type(context[key]) is int and 1 <= context[key] <= high,
                         f"{path}: context.{key} needs an integer from 1 to {high}")
+    if "lead" in data:
+        assignment(data["lead"], "lead")
+    if "workers" in data:
+        workers = data["workers"]
+        assignment(workers, "workers", ("max", "tasks"))
+        if "max" in workers:
+            require("max_workers" not in data and type(workers["max"]) is int and workers["max"] >= 0,
+                    "Choose one nonnegative workers.max or max_workers")
+            data["max_workers"] = workers.pop("max")
+        tasks = workers.get("tasks", {})
+        require(isinstance(tasks, dict), "Expected [workers.tasks.TASK]")
+        for task, item in tasks.items():
+            require(re.fullmatch("[A-Za-z0-9][A-Za-z0-9_-]{0,62}", task), "Invalid worker task")
+            assignment(item, "worker_" + task)
     if "models" in data:
         require(isinstance(data["models"], dict), f"{path}: expected [models]")
         for role, spec in data["models"].items():
             require(role != "review_chair", "review_chair is reserved for automatic quota fallback")
-            validate_spec(role, spec)
+            require(role in MODEL_CLIENTS, f"Unknown model role {role}")
+            table = {"lead": "lead", "worker": "workers"}.get(role)
+            if table in data:
+                client, inline = assignment(data[table], table, ("tasks",))
+                require(not inline, f"Choose {table}.model or models.{role}")
+                validate_spec(role, spec, client)
+            else:
+                validate_spec(role, spec)
     if "review" in data:
         review = data["review"]
+        if isinstance(review, dict) and "seats" in review:
+            entries = named_review(review)
+            rules = review.get("fallback", {})
+            require(isinstance(rules, dict), "Expected [review.fallback.ID]")
+            for key, rule in rules.items():
+                require(key in entries and entries[key][0] == "agy", "Fallback must target an AGY seat")
+                fallback_rule(rule)
+            return data
         require(
             isinstance(review, dict) and not review.keys() - {"reviewers", "chair", "agy_model"},
             f"{path}: invalid [review] settings",
@@ -304,6 +383,7 @@ def config(folder, args):
     sources = {}
     files = []
     fingerprints = []
+    providers = {"lead": "claude", "worker": "claude"}
     paths = [folder.parent / "team.toml", folder / "team.toml"]
     if args.config is not None:
         paths = [folder.parent / args.config]
@@ -318,6 +398,25 @@ def config(folder, args):
             )
             source = str(path.relative_to(folder.parent))
             files.append(source)
+            for table, key in (("lead", "lead"), ("workers", "worker")):
+                if table not in values:
+                    continue
+                item = values.pop(table)
+                if key == "worker":
+                    for old in list(providers):
+                        if old.startswith("worker_"):
+                            providers.pop(old)
+                            models.pop(old, None)
+                            sources.pop(old, None)
+                            sources.pop("models." + old, None)
+                for role, data in [(key, item)] + [("worker_" + t, v) for t, v in item.get("tasks", {}).items()]:
+                    providers[role], spec = assignment(data, role, ("tasks",))
+                    sources[role] = source
+                    models.pop(role, None)
+                    sources.pop("models." + role, None)
+                    if spec:
+                        models[role] = spec
+                        sources["models." + role] = source
             for key, value in values.items():
                 if key == "version":
                     continue
@@ -336,34 +435,75 @@ def config(folder, args):
                         sources.pop("models.review_agy", None)
                     saved[key] = value
                     sources[key] = source
+
+    def change_provider(key, client):
+        require(client in CLIENTS, f"Invalid provider for {key}")
+        if providers.get(key) != client:
+            models.pop(key, None)
+            sources.pop("models." + key, None)
+        providers[key] = client
+        sources[key] = "command"
+
+    if args.lead:
+        change_provider("lead", args.lead)
+    if args.workers:
+        change_provider("worker", args.workers)
+    for task, client in args.task_worker:
+        require(re.fullmatch("[A-Za-z0-9][A-Za-z0-9_-]{0,62}", task), "Invalid worker task")
+        key = "worker_" + task
+        require(sources.get(key) != "command", f"Repeated task assignment {task}")
+        change_provider(key, client)
+
     review = saved.get("review", {})
+    entries = named_review(review) if "seats" in review else {}
+    rules = dict(review.get("fallback", {}))
     if "agy_model" in review:
         sources["model"] = sources["review"]
     if args.panel or args.reviewers is not None:
-        roster = list(CLIENTS) if args.panel else args.reviewers.split(",")
-        review = dict(review, reviewers=roster) if "agy" in roster else {"reviewers": roster}
+        names = list(CLIENTS) if args.panel else args.reviewers.split(",")
+        seats(names)
+        entries, rules = {}, {}
         sources["review"] = "command"
-        if "agy" not in roster:
+        if "agy" not in names:
             sources.pop("model", None)
-    names = review.get("reviewers", ["codex"])
-    seats(names, requested=True)
-    active = {"lead", "worker", *("review_" + name for name in names)}
+    else:
+        names = [v[0] for v in entries.values()] or review.get("reviewers", ["codex"])
+    # Positional IDs give the short CLI form the same independent pinning as named seats.
+    if not entries and (len(set(names)) != len(names) or args.seat_fallback
+                        or any(re.fullmatch("R[0-9]+", row[0]) for row in args.role_model)):
+        entries = {f"R{i}": (client, {}) for i, client in enumerate(names, 1)}
+    seat_keys = dict(zip(seats(names), entries))
+    if entries:
+        for key, (client, spec) in entries.items():
+            providers[key] = client
+            template = "review_" + client
+            if spec or template in models:
+                models[key] = spec or models[template]
+                sources["models." + key] = sources["review"] if spec else sources["models." + template]
+    for key, percent, client, family, version, effort in args.seat_fallback:
+        require(key in entries and entries[key][0] == "agy" and percent.isdecimal(),
+                "--seat-fallback needs an AGY seat and integer percent")
+        rules[key] = dict(remaining_below=int(percent), provider=client, model=family, version=version, effort=effort)
+        fallback_rule(rules[key])
+    active = set(providers) if entries else {*providers, *("review_" + name for name in names)}
     for role in models.keys() - active:
         del models[role]
         sources.pop("models." + role, None)
     overrides = set()
     for role, *values in args.role_model:
         spec = dict(zip(MODEL_FIELDS, values))
-        validate_spec(role, spec)
+        validate_spec(role, spec, providers.get(role))
         require(role in active and role not in overrides, f"Inactive or repeated model override for {role}")
         overrides.add(role)
         models[role] = spec
         sources["models." + role] = "command"
-    model = review.get("agy_model", NEON if "agy" in names else None)
+    model = (review.get("agy_model") or NEON) if "agy" in names else None
     if args.agy_model is not None:
-        require("review_agy" not in overrides, "Choose --agy-model or --role-model review_agy")
-        models.pop("review_agy", None)
-        sources.pop("models.review_agy", None)
+        agy_keys = [k for k, (c, _) in entries.items() if c == "agy"] or ["review_agy"]
+        require(not overrides.intersection(agy_keys), "Choose --agy-model or --role-model for AGY")
+        for key in agy_keys:
+            models.pop(key, None)
+            sources.pop("models." + key, None)
         model = args.agy_model
         sources["model"] = "command"
     if model is not None:
@@ -377,7 +517,8 @@ def config(folder, args):
         elif key in saved:
             options[key] = saved[key]
     options.update({key: saved[key] for key in ctx.WATCH if key in saved})
-    return dict(names=names, model=model, models=models, default_yolo=saved.get("yolo", False),
+    return dict(names=names, model=model, models=models, providers=providers, seat_keys=seat_keys,
+                fallback=rules, default_yolo=saved.get("yolo", False),
                 sources=sources, files=files, options=options, fingerprints=fingerprints)
 
 
@@ -389,7 +530,7 @@ def permissions(config, args):
     require(sys.stdin.isatty(), "Saved YOLO needs interactive confirmation. Use --no-yolo instead.")
     print(
         f"WARNING: {config['sources']['yolo']} defaults to YOLO for {args.project}. "
-        f"Claude lead and workers, reviewers {','.join(config['names'])}. "
+        f"Lead {provider(config, 'lead')}, workers {provider(config, 'worker')}, reviewers {','.join(config['names'])}. "
         "Tool permissions skipped. Codex also loses sandbox protection.",
         flush=True,
     )
@@ -506,13 +647,61 @@ def weekly_remaining(identity):
     return fraction
 
 
+def implementation_roles(config):
+    return ["lead", "worker", *(k for k in config.get("providers", {}) if k.startswith("worker_"))]
+
+
+def agy_model(config, key):
+    if key in config.get("pins", {}):
+        return config["pins"][key]
+    if key in implementation_roles(config):
+        return NEON
+    return config["model"]
+
+
+def route_named(config, remaining):
+    """Swap just the selected slots, retaining their IDs, order and chair."""
+    providers = config["providers"] = dict(config["providers"])
+    models = config["models"] = dict(config["models"])
+    sources = config["sources"] = dict(config["sources"])
+    keys = list(config["seat_keys"].values())
+    for key in keys:
+        if providers[key] != "agy":
+            continue
+        rule = config["fallback"].get(key)
+        if rule:
+            client, spec, limit = fallback_rule(rule)
+        else:
+            client, spec, limit = "claude", fallback_models([])["review_chair"], 20
+        if remaining >= limit / 100:
+            continue
+        providers[key] = client
+        models.pop(key, None)
+        sources.pop("models." + key, None)
+        if spec:
+            models[key] = spec
+            sources["models." + key] = "weekly quota"
+        sources[key] = "weekly quota"
+        print(f"WARNING: Gemini below {limit}% weekly. Seat {key} switched to {client}.",
+              file=sys.stderr, flush=True)
+    config["names"] = [providers[k] for k in keys]
+    config["seat_keys"] = dict(zip(seats(config["names"]), keys))
+    if "agy" not in config["names"]:
+        config["model"] = None
+        sources.pop("model", None)
+
+
 def fresh_launch(config, args):
     """Resolve the effective panel before confirming permissions or freezing role models."""
     check = None
-    if "agy" in config["names"]:
+    uses_agy = any(provider(config, k) == "agy" for k in implementation_roles(config))
+    if uses_agy or "agy" in config["names"]:
         check = current_agy()
+    if "agy" in config["names"]:
         remaining = weekly_remaining(check[0])
-        if remaining < GEMINI_WEEKLY_MIN:
+        if config.get("seat_keys"):
+            route_named(config, remaining)
+        elif remaining < GEMINI_WEEKLY_MIN:
             # Do not mutate the original profile used for the launch-time consistency check.
             peers = [name for name in config["names"] if name != "agy"]
             config["names"] = ["claude", *peers]
@@ -530,6 +719,7 @@ def fresh_launch(config, args):
                   "Chair: Claude Opus 5.5 (xhigh)."
                   + (" Independent Claude reviewer: Opus 5.6 (xhigh)." if "claude" in peers else ""),
                   file=sys.stderr, flush=True)
+        if not uses_agy and "agy" not in config["names"]:
             check = None
     yolo = permissions(config, args)
     preflight(config, yolo, checked=check)
@@ -540,18 +730,22 @@ def preflight(config, yolo, *, replacement=False, checked=None, seat=None):
     reviewers = seats(config["names"])
     if seat is not None:
         reviewers = {seat: reviewers[seat]}
-    if "agy" in reviewers.values():
-        identity, installed = checked or current_agy()
-        if agy_identity() != identity:
-            refuse_agy("Executable changed before model lookup.")
-    for name in set(reviewers.values()):
-        require(shutil.which(name), f"Missing reviewer executable: {name}")
     roles = [reviewer_key(role, client, config) for role, client in reviewers.items()]
     if not replacement:
-        roles.extend(["lead", "worker"])
-    if "agy" not in reviewers.values():
+        roles.extend(implementation_roles(config))
+    return check_tools(config, roles, yolo, checked)
+
+
+def check_tools(config, roles, yolo, checked=None):
+    clients = {provider(config, role) for role in roles}
+    for name in clients:
+        require(shutil.which(name), f"Missing executable: {name}")
+    if "agy" not in clients:
         pin_models(config, roles)
         return
+    identity, installed = checked or current_agy()
+    if agy_identity() != identity:
+        refuse_agy("Executable changed before model lookup.")
     help_text = sp.check_output(["agy", "--help"], text=True, stderr=sp.STDOUT, timeout=12)
     require(
         "--model" in help_text and (not yolo or "--dangerously-skip-permissions" in help_text),
@@ -564,18 +758,21 @@ def preflight(config, yolo, *, replacement=False, checked=None, seat=None):
     listing = sp.check_output(["agy", "models"], text=True, timeout=20)
     choices = {line.split()[0]: [] for line in listing.splitlines() if line.strip()}
     pin_models(config, roles, choices)
-    require(
-        config["model"] in choices,
-        f"Model {config['model']} unavailable. Check agy models or sign in.",
-    )
+    for key in roles:
+        if provider(config, key) == "agy":
+            model = agy_model(config, key)
+            validate_model(model, ["agy"])
+            require(model in choices, f"Model {model} unavailable. Check agy models or sign in.")
     return identity, installed
 
 
 def model_lock(config):
     # Detect accidental loss or drift of either the frozen ID or the effort during a session.
-    if not config.get("pins"):
+    if not config.get("pins") and not config.get("providers"):
         return ""
     payload = [config["models"], config["pins"]]
+    if "providers" in config:
+        payload.extend([config["providers"], config["seat_keys"]])
     return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
 
 
@@ -596,7 +793,13 @@ def live(session):
     require(isinstance(models, dict) and isinstance(pins, dict) and pins.keys() == models.keys(),
             "Missing or inconsistent live model pins. Inspect team before launch.")
     require(model_lock(data) == lock, "Live model settings changed or missing. Inspect team before launch.")
-    if "review_chair" in models or data["names"].count("claude") == 2:
+    providers = data.get("providers", {})
+    require(isinstance(providers, dict) and all(c in CLIENTS for c in providers.values()),
+            "Invalid provider configuration")
+    if data.get("seat_keys"):
+        for role, client in seats(data["names"]).items():
+            require(providers[reviewer_key(role, client, data)] == client, "Live seat changed")
+    elif "review_chair" in models or len(data["names"]) != len(set(data["names"])):
         actual = {k: v for k, v in models.items() if k in ("review_chair", "review_claude")}
         require(data["names"][0] == "claude" and "agy" not in data["names"]
                 and data.get("sources", {}).get("review") == "weekly quota"
@@ -604,9 +807,9 @@ def live(session):
                 "Inconsistent quota fallback seats or models. Inspect team before launch.")
     for role, model in pins.items():
         spec = models[role]
-        validate_spec(role, spec)
+        client = provider(data, role)
         require(isinstance(model, str), "Invalid live model ID")
-        resolve_model(role, spec, {model: [spec["effort"]]})
+        resolve_model(role, spec, {model: [spec["effort"]]}, client=client)
         if role == "review_agy":
             require(model == data["model"], "Gemini pin changed")
     return data

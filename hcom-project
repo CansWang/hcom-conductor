@@ -564,6 +564,10 @@ def decisions(folder):
         sys.exit(f"Invalid JSON in {path}")
 
 
+def lead_label(row):
+    return {"claude": "Claude", "agy": "Antigravity", "codex": "Codex"}[row.get("lead_provider", "claude")]
+
+
 def reviewer(row):
     return "Panel" if "panel" in row else "Codex"
 
@@ -644,7 +648,7 @@ class ReviewState:
                         raise ValueError
                 elif "single" in row:
                     validate_single(row)
-                if not (stage in self.rows and type(request) is int and type(reply) is int
+                if not (row.get("lead_provider", "claude") in panel.CLIENTS and stage in self.rows and type(request) is int and type(reply) is int
                         and previous < request < reply
                         and row["lead"] in ("APPROVED", "CHANGES")
                         and verdict(row) in ("APPROVED", "CHANGES")
@@ -804,8 +808,8 @@ def decide_review(folder, stage, extra):
         if isinstance(body, str) and body.strip():
             notes.append("".join(c for c in body if c.isprintable() or c in "\n\t"))
     details = "\n".join(notes).strip() or "No explanation recorded. Check with the reviewers."
-    findings = f"{source} (Claude {last['lead']}, {reviewer(last)} {verdict(last)}) — " + " ".join(details.split())
-    print(f"Latest {source} | Claude {last['lead']} | {reviewer(last)} {verdict(last)}")
+    findings = f"{source} ({lead_label(last)} {last['lead']}, {reviewer(last)} {verdict(last)}) — " + " ".join(details.split())
+    print(f"Latest {source} | {lead_label(last)} {last['lead']} | {reviewer(last)} {verdict(last)}")
     preview = 240 if extra else 4000
     print(details[:preview] + ("…" if len(details) > preview else ""))
     print(f"Full report: {folder / 'reviews/README.md'}")
@@ -918,11 +922,11 @@ def show_review(folder, state, stage, revision, status):
     elif approved(rounds, 1):
         reason = "Both approved this version, but more required rounds remain."
     else:
-        who = " and ".join(name for name, key in (("Claude", "lead"), (reviewer(last), "codex"))
+        who = " and ".join(name for name, key in ((lead_label(last), "lead"), (reviewer(last), "codex"))
                            if (verdict(last) if key == "codex" else last[key]) == "CHANGES")
         reason = f"{who} requested changes."
     print(f"TL;DR  {reason}")
-    print(f"{label} {last['revision'][:12]}  ->  Claude {last['lead']} / {reviewer(last)} {verdict(last)}"
+    print(f"{label} {last['revision'][:12]}  ->  {lead_label(last)} {last['lead']} / {reviewer(last)} {verdict(last)}"
           f"  ->  {status} for {revision[:12]}")
     gaps = list(report_gaps(last))
     if gaps:
@@ -938,7 +942,7 @@ def show_review(folder, state, stage, revision, status):
         fields = [("Resolution", "resolution")]
         if any(gap.startswith("Summary") for gap in gaps):
             if last["lead"] == "CHANGES":
-                fields.append(("Claude", "assessment"))
+                fields.append((lead_label(last), "assessment"))
             if verdict(last) == "CHANGES":
                 fields.append((reviewer(last), "comments"))
         shown = False
@@ -1096,17 +1100,17 @@ def exchange(folder, row):
 
 def round_page(row, label, number):
     page = [f"# {label} review · Round {number:02d}",
-            f"**TL;DR** Claude lead **{row['lead']}** · {reviewer(row)} **{verdict(row)}**",
+            f"**TL;DR** {lead_label(row)} lead **{row['lead']}** · {reviewer(row)} **{verdict(row)}**",
             "[All reviews](../README.md) · [Plan](../../PLAN.md) · [Status](../../STATUS.md)",
             f"Reviewed revision `{row['revision']}` · HCOM #{row['request']} → #{row['reply']}"]
     outcome = "Changes requested" if not approved([row], 1) else "Both approved this round"
     page.append(f"```text\n{label} {row['revision'][:12]}\n"
-                f"  +-- Claude lead  {row['lead']}\n  +-- {reviewer(row)}        {verdict(row)}\n"
+                f"  +-- {lead_label(row)} lead  {row['lead']}\n  +-- {reviewer(row)}        {verdict(row)}\n"
                 f"  `-> {outcome}\n```")
     if "panel" in row:
         page.append(f"[Consolidated critique](../../{panel.report_path(row['panel'])})")
     for title, key in (("Resolution and open issues", "resolution"), (reviewer(row) + " comments", "comments"),
-                       ("Claude lead assessment", "assessment"), ("Response", "response"),
+                       (lead_label(row) + " lead assessment", "assessment"), ("Response", "response"),
                        ("Original review request", "request_text")):
         body = row.get(key)
         if not isinstance(body, str) or not body.strip():
@@ -1140,6 +1144,10 @@ def archive_reviews(folder, counts, new=None, *, quiet=False):
             session = session_name(folder.parent.parent, folder.name)
             record = panel.for_archive(folder, session, new, lambda stage: review_revision(folder, stage))
             new.update(panel=record, panel_verdict=panel.verified(record), comments=record["report"])
+        session = session_name(folder.parent.parent, folder.name)
+        lead_client = panel.provider(panel.live(session), "lead")
+        if lead_client != "claude":
+            new["lead_provider"] = lead_client
         history.append(new)
     state = ReviewState(folder, counts, history, recording=new is not None)
     current = state.rows
@@ -1182,7 +1190,7 @@ def archive_reviews(folder, counts, new=None, *, quiet=False):
             lines.append("No rounds recorded yet.")
             continue
         heading = "Reviewer" if any("panel" in r for r in rows) else "Codex"
-        lines.extend([f"| Round | Revision | Claude lead | {heading} |", "| --- | --- | --- | --- |"])
+        lines.extend([f"| Round | Revision | Implementation lead | {heading} |", "| --- | --- | --- | --- |"])
         for number, row in enumerate(rows, 1):
             if "panel" in row:
                 panel.publish(folder, row["panel"])
@@ -1351,19 +1359,20 @@ def team_mode(target, bus):
     return result.stdout.strip() == "HCO_PERMISSION_MODE=yolo"
 
 
-def view_project(target, role, roles):
+def view_project(target, role, roles, lead):
     # Match whole names before passing a tmux-generated ID to the client.
     rows = output("tmux", "list-windows", "-t", target, "-F",
                   "#{window_id} #{window_index} #{window_active} #{window_name}").splitlines()
     windows = [row.split(" ", 3) for row in rows]
     if role:
-        name = {**{client: r for r, client in roles.items()}, "claude": "lead"}.get(role, role)
+        aliases = {client: r for r, client in roles.items() if list(roles.values()).count(client) == 1}
+        name = {**aliases, lead: "lead"}.get(role, role)
         matches = [wid for wid, _, _, title in windows if title == name]
         if len(matches) == 1:
             connect(f"{target}:{matches[0]}")
         print(f"No unique window for {role!r}. Available windows:", file=sys.stderr)
     for _, index, active, title in windows:
-        label = {"lead": "Claude Code", "dashboard": "HCOM", **roles}.get(title, "")
+        label = {"lead": "Claude Code" if lead == "claude" else lead, "dashboard": "HCOM", **roles}.get(title, "")
         marker = "*" if active == "1" else " "
         print(f"{marker} {index}  {title:<16} {label}".rstrip())
     if role:
@@ -1403,27 +1412,41 @@ def reviewer_window(session, role, root, config, yolo, command, common, agy_chec
                    "then wait. Do not edit files or delegate.")
     else:
         common += panel.instructions(command, roles, role)
-    argv = [client, "--run-here", "--tag", panel.tag(role)]
-    flags = ["--dangerously-skip-permissions"] if yolo else []
+    key = panel.reviewer_key(role, client, config)
+    return agent_window(session, role, root, config, key, yolo, agy_check, instructions=common)
+
+
+def agent_window(session, role, cwd, config, key, yolo, agy_check, *, instructions="", prompt=""):
+    client = panel.provider(config, key)
+    tag = "work" if role.startswith("work-") else panel.tag(role)
+    argv = [client, "--run-here", "--tag", tag]
+    notes = None
     if client == "agy":
-        if panel.agy_identity() != agy_check[0]:
-            panel.refuse_agy("The executable changed during team startup. Inspect the partial team.")
-        return new_window(session, role, root, *argv, "--model", config["model"], *flags, notes=common)
+        if not agy_check or panel.agy_identity() != agy_check[0]:
+            panel.refuse_agy("The executable changed during launch. Inspect the partial team.")
+        argv.extend(["--model", panel.agy_model(config, key)])
+        notes = instructions or "Follow the assigned worker task only."
+    else:
+        argv.extend(panel.model_args(config, key))
     if client == "codex":
-        # Prevent HCOM from injecting a network override.
-        flags = ["-c", "sandbox_workspace_write.network_access=false"]
-        if yolo:
-            flags.append("--dangerously-bypass-approvals-and-sandbox")
-    option = "--append-system-prompt" if client == "claude" else "--hcom-system-prompt"
-    return new_window(session, role, root, *argv, *panel.model_args(config, panel.reviewer_key(role, client, config)),
-                      *flags, option, common)
+        argv.extend(["-c", "sandbox_workspace_write.network_access=false"])
+    if yolo:
+        argv.append("--dangerously-bypass-approvals-and-sandbox" if client == "codex"
+                    else "--dangerously-skip-permissions")
+    if instructions and client != "agy":
+        option = "--append-system-prompt" if client == "claude" else "--hcom-system-prompt"
+        argv.extend([option, instructions])
+    if prompt:
+        argv.extend(["--hcom-prompt", prompt])
+    return new_window(session, role, cwd, *argv, notes=notes)
 
 
 def stop_panes(session, *, replacing=False, yolo=None):
     """Only operate on the standard, unshared panes of this exact feature."""
     fmt = ("#{pane_id}|#{pane_pid}|#{window_name}|#{@hco_task}|#{pane_dead}|"
            "#{window_linked}|#{synchronize-panes}|#{pane_in_mode}|#{pane_start_command}")
-    roles = panel.seats(panel.live(session)["names"])
+    config = panel.live(session)
+    roles = panel.seats(config["names"])
     panes = {}
     for line in ctx.run("tmux", "list-panes", "-s", "-t", "=" + session, "-F", fmt).splitlines():
         pane, pid, role, task, dead, linked, sync, mode, command = line.split("|", 8)
@@ -1436,7 +1459,7 @@ def stop_panes(session, *, replacing=False, yolo=None):
         if (dead, linked, sync, mode) != ("0", "0", "0", "0"):
             sys.exit(f"Refusing shutdown: {role} pane is dead, shared, synchronized or in copy mode.")
         args = shlex.split(command)
-        tool = roles.get(role, "claude")
+        tool = roles.get(role, panel.provider(config, "lead"))
         expected = [] if role == "dashboard" else [tool, "--run-here", "--tag", panel.tag(role)]
         if not args or Path(args[0]).name != "hcom" or args[1:5] != expected:
             sys.exit(f"Cannot verify {role} pane {pane}. Inspect tmux before stopping.")
@@ -1760,7 +1783,8 @@ def stop_feature(folder, session, dry_run):
     original = folder.stat()
     team, panes, agents, issues = stop_snapshot(folder, session)
     print(f"{folder.name}: 0 workers. Saved plans, reviews and reports will be kept.")
-    roles = panel.seats(panel.live(session)["names"])
+    config = panel.live(session)
+    roles = panel.seats(config["names"])
     order = (*reversed(roles), "lead", "dashboard")
     for role in (*order, "inbox", "history", "panel"):
         if role in issues:
@@ -1794,7 +1818,7 @@ def stop_feature(folder, session, dry_run):
             key = agents.pop(role, None)
             issues.pop(role, None)
             # Never submit terminal text or force-kill a client that refuses to exit.
-            awaiting_confirmation = roles.get(role) == "agy"
+            awaiting_confirmation = roles.get(role, panel.provider(config, "lead") if role == "lead" else None) == "agy"
             keys = ["C-d"] if role == "dashboard" or awaiting_confirmation else ["C-d", "C-d"]
             print(f"Requesting exit of {role}...", flush=True)
             ctx.run("tmux", "send-keys", "-t", pane, *keys)
@@ -1999,13 +2023,20 @@ def main():
                         help="seconds between samples, 1 to 3600 (default 30)")
     parser.add_argument("--coordination", choices=("managed", "legacy"),
                         help="choose coordination on fresh launch only (new features default to managed)")
+    parser.add_argument("--lead", choices=panel.CLIENTS, help="implementation lead provider")
+    parser.add_argument("--workers", choices=panel.CLIENTS, help="default worker provider")
+    parser.add_argument("--task-worker", nargs=2, action="append", default=[], metavar=("TASK", "PROVIDER"),
+                        help="choose a provider for a task at team launch (repeatable)")
+    parser.add_argument("--seat-fallback", nargs=6, action="append", default=[],
+                        metavar=("ID", "PERCENT", "PROVIDER", "FAMILY", "VERSION", "EFFORT"),
+                        help="replace an AGY seat below the weekly percentage on fresh launch")
     selection = parser.add_mutually_exclusive_group()
     selection.add_argument("--panel", action="store_true", help="Neon chair with Codex and independent Claude")
     selection.add_argument("--reviewers", help="comma-separated reviewers (agy,codex,claude), chair first")
     parser.add_argument("--agy-model", help="direct Gemini model ID from agy models")
     parser.add_argument("--role-model", nargs=4, action="append", default=[],
                         metavar=("ROLE", "FAMILY", "VERSION", "EFFORT"),
-                        help="pin lead, worker, review_claude, review_codex or review_agy (repeat per role)")
+                        help="pin lead, worker, worker_TASK, seat ID or review_PROVIDER (repeat per role)")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--phase-status", action="store_true", help="show closure, outstanding work and adoption preview")
     mode.add_argument("--proposals", nargs="?", const="", metavar="ID", help="read saved follow-ups")
@@ -2048,7 +2079,7 @@ def main():
     for role in ("claude", "codex", "dashboard"):
         mode.add_argument("--" + role, dest="view", action="store_const", const=role,
                           help=f"jump to {role} in a running project")
-    mode.add_argument("--worker", nargs=2, metavar=("TASK", "WORKTREE"), help="launch one fresh Claude worker for an authorized task")
+    mode.add_argument("--worker", nargs=2, metavar=("TASK", "WORKTREE"), help="launch one fresh worker for an authorized task")
     args = parser.parse_intermixed_args()
     os.umask(0o077)
     if args.config is not None:
@@ -2066,7 +2097,8 @@ def main():
     review_command = decision or args.record_review or args.reviews or args.check_reviews
     setting_reviews = args.plan_reviews is not None or args.final_reviews is not None
     setting_context = any(v is not None for v in (args.context, args.prepare_threshold, args.context_interval))
-    select_panel = bool(args.role_model) or args.panel or args.reviewers is not None or args.agy_model is not None
+    select_panel = (bool(args.role_model or args.lead or args.workers or args.task_worker or args.seat_fallback)
+                    or args.panel or args.reviewers is not None or args.agy_model is not None)
     phase_command = (args.phase_status or args.proposals is not None or args.record_proposal
                      or args.close_phase or args.adopt_phase or args.resume_phase is not None
                      or args.end_unreviewed is not None or args.start_proposal is not None)
@@ -2389,7 +2421,7 @@ def main():
             context.start(folder, session)
         if args.init or (active and setting_context):
             return
-    required = ("tmux",) if viewing else ("tmux", "hcom", "claude", *config["names"])
+    required = ("tmux",) if viewing else ("tmux", "hcom")
     for cmd in required:
         if not shutil.which(cmd):
             sys.exit(f"Missing command: {cmd}")
@@ -2416,13 +2448,21 @@ def main():
         if args.list:
             print("Team permissions:", "YOLO" if yolo else "default")
             print(worker_usage(folder, session)[2])
+            print("Implementation:", ", ".join(f"{k}={panel.provider(config, k)}"
+                                               for k in panel.implementation_roles(config)))
+            if config.get("seat_keys"):
+                for role, client in roles.items():
+                    key = panel.reviewer_key(role, client, config)
+                    note = " (quota fallback)" if config["sources"].get(key) == "weekly quota" else ""
+                    print(f"  {key}: {role} ({client}){note}")
             for role, spec in config.get("models", {}).items():
                 print(f"  {role}: {spec['family']} {spec['version']} -> {config['pins'][role]} "
                       f"(effort {spec['effort']}, pinned at launch)")
             if config.get("files"):
                 print("Launch profile:", " + ".join(config["files"]))
             if is_panel or config["sources"]:
-                print("Reviewers (chair first):", ", ".join(config["names"]), config["model"] or "")
+                print("Reviewers (chair first):", ", ".join(config["names"]),
+                      (config["model"] or "") if "agy" in config["names"] and not config.get("seat_keys") else "")
                 if config["sources"].get("review") == "weekly quota":
                     print("Chair selected at launch because Gemini weekly quota was below 20%.")
                     if "review_chair" in config.get("pins", {}):
@@ -2461,18 +2501,19 @@ def main():
                     f"{s} {len(progress[s])}/{counts[s]}" for s in counts))
             else:
                 print("Plan BLOCKED. Review rounds required: plan 1, final 1.")
-        return view_project(target, args.view, roles)
+        return view_project(target, args.view, roles, panel.provider(config, "lead"))
     hcom = shutil.which("hcom")
     command, common = launch_guidance(folder, team, managed, phase_record, snapshot.get("context"))
-    claude_args = ["--dangerously-skip-permissions"] if yolo else []
+    lead_client = panel.provider(config, "lead")
 
     if args.worker:
         if not active:
             sys.exit("Start the lead and reviewer first")
-        if "worker" in config.get("models", {}):
-            panel.pin_models(config, ["worker"])
         task, raw_path = args.worker
         task = identifier(task)
+        key = panel.worker_key(config, task)
+        worker_client = panel.provider(config, key)
+        agy_check = panel.check_tools(dict(config, pins=dict(config.get("pins", {}))), [key], yolo)
         tree = Path(raw_path).resolve(strict=True)
         def git_at(where, *params):
             return output("git", "-C", where, *params)
@@ -2484,7 +2525,7 @@ def main():
             sys.exit("Worker needs a clean worktree")
         name = "work-" + task
         revision = git_at(root, "hash-object", folder / "PLAN.md")
-        prompt = common + (f"You are the fresh Claude worker for task {task} only. Plan blob {revision}. "
+        prompt = common + (f"You are the fresh {worker_client} worker for task {task} only. Plan blob {revision}. "
                            "Confirm the lead's assignment, authorization and prerequisites in STATUS.md before edits. "
                            "Stop and notify the lead if anything is missing. Never delegate.")
         # Serialize the check and launch across features as well as concurrent
@@ -2512,10 +2553,10 @@ def main():
                     or heads != [git_at(repo, "rev-parse", "HEAD") for repo in (root, tree)]):
                 sys.exit("Plan or checkout changed during launch. Recheck the assignment.")
             if managed:
+                os.environ["HCOM_DIR"] = str(bus)
                 mid = inbox.assignment(folder, session, name, tree, revision, prompt)
                 prompt += f" Claim launch assignment {mid} before starting and complete it after durable delivery."
-            pane = new_window(session, name, tree, "claude", "--run-here", "--tag", "work",
-                          *panel.model_args(config, "worker"), *claude_args, "--hcom-prompt", prompt)
+            pane = agent_window(session, name, tree, config, key, yolo, agy_check, prompt=prompt)
             if managed:
                 inbox.bind_worker(folder, mid, pane)
             sp.run(["tmux", "set-option", "-p", "-t", pane, "@hco_task", task], check=True)
@@ -2527,7 +2568,7 @@ def main():
         # Only an explicit goal or a requested prior briefing starts a turn.
         common += review_prompt(command, counts, is_panel)
         initial_limit = snapshot["max_workers"] if snapshot else worker_limit(folder)
-        lead = common + (f"You are the Claude Code lead. Coordinate with the review-tagged Codex here. "
+        lead = common + (f"You are the implementation lead. Coordinate with the review-tagged Codex here. "
                          "Wait for an explicit user task or instruction to resume. Before that, do not inspect "
                          "files, infer tasks, send messages, plan, or launch workers. A question alone is not a task. "
                          "Once assigned, record the user's scope, draft the plan, request independent Codex review "
@@ -2545,6 +2586,9 @@ def main():
         if is_panel:
             lead = lead.replace("review-tagged Codex", "review-tagged chair").replace("Codex", "panel")
             lead += panel.instructions(command, roles, "lead")
+        assignments = {k: panel.provider(config, k) for k in panel.implementation_roles(config) if k != "lead"}
+        lead += (f" Your provider is {lead_client}. Worker assignments are frozen for this team: {assignments}. "
+                 "Use the exact task ID when dispatching. Role assignments here override older provider examples. ")
         sources = prior_sources(folder, verify=True)
         pending = folder / "prior/pending"
         briefing = bool(sources and (args.prior or pending.exists()))
@@ -2560,7 +2604,6 @@ def main():
                     first += "After summarizing, stop and wait for a new explicit user task."
         if args.goal:
             first += f"\nUser task for this feature:\n{args.goal}"
-        initial = ["--hcom-prompt", first.lstrip()] if first else []
         # Serialize session creation with the last active-team check during removal.
         with directory_lock(folder):
             if not saved_feature(folder):
@@ -2576,7 +2619,7 @@ def main():
             if agy_check and panel.verify_agy() != agy_check:
                 panel.refuse_agy("The executable or version changed after the latest release check.")
             panel.setup(folder, config, managed, review_history(folder))
-            live_config = {k: config[k] for k in ("names", "model", "sources", "files", "models", "pins")}
+            live_config = {k: config[k] for k in ("names", "model", "sources", "files", "models", "pins", "providers", "seat_keys")}
             if args.no_yolo or args.yolo or (config["default_yolo"] and not yolo):
                 live_config["sources"] = dict(config["sources"], yolo="command")
             sp.run(["tmux", "new-session", "-d", "-s", session, "-n", "dashboard", "-c", root,
@@ -2595,8 +2638,8 @@ def main():
                     "#[bg=red,fg=white,bold] YOLO #[default] "], check=True)
         for role in roles:
             reviewer_window(session, role, root, config, yolo, command, common, agy_check)
-        new_window(session, "lead", root, "claude", "--run-here", "--tag", "lead",
-               *panel.model_args(config, "lead"), *claude_args, "--append-system-prompt", lead, *initial)
+        agent_window(session, "lead", root, config, "lead", yolo, agy_check,
+                     instructions=lead, prompt=first.lstrip())
         if briefing:
             pending.unlink(missing_ok=True)
         sp.run(["tmux", "select-window", "-t", session + ":lead"], check=True)

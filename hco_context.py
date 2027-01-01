@@ -396,7 +396,8 @@ def members(session, *, starting=False):
         if dead == "0":
             panes[pane] = "work-" + task if task else name
     import hco_panel as panel
-    roles = panel.seats(panel.live(session)["names"])
+    config = panel.live(session)
+    roles = panel.seats(config["names"])
     result = {}
     for a in json.loads(run("hcom", "list", "--json")):
         ctx = a.get("launch_context") or {}
@@ -406,14 +407,15 @@ def members(session, *, starting=False):
         if not role:
             continue
         if role.startswith("work-") and re.fullmatch(r"work-[\w-]+", role):
-            expected = ("work", "claude")
+            expected_tag, client = "work", panel.provider(config, panel.worker_key(config, role[5:]))
         elif role == "lead":
-            expected = ("lead", "claude")
+            expected_tag, client = "lead", panel.provider(config, "lead")
         elif role in roles:
             client = roles[role]
-            expected = (panel.tag(role), "antigravity" if client == "agy" else client)
+            expected_tag = panel.tag(role)
         else:
             continue
+        expected = (expected_tag, "antigravity" if client == "agy" else client)
         if ((tag, a.get("tool")) != expected
                 or not re.fullmatch(re.escape(tag) + r"-[a-zA-Z0-9_]+", name)
                 or not a.get("process_bound") or not ctx.get("process_id")
