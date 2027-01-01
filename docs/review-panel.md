@@ -43,7 +43,15 @@ With no saved selection or flags, HCO starts a single Codex reviewer. A [TOML pr
 
 [Pin models by role](../README.md#pin-models-by-role) with `models.review_agy`, `models.review_codex` and `models.review_claude` in your launch profile. For example, moving Codex into the chair keeps its Codex model and effort. A replacement must use the original selection. Check the launch settings with `hco demo -l`. The implementation lead and workers have separate settings.
 
-If the roster includes Gemini, HCO [checks the latest stable Antigravity CLI release](../README.md#gemini-through-antigravity) and the selected model. An unavailable or unverified client stops startup. The same rule applies in YOLO mode.
+If the roster includes Gemini, HCO [checks the latest stable Antigravity CLI release and weekly quota](../README.md#gemini-through-antigravity). With less than 20% left, the default panel keeps three seats. The same rule applies in YOLO mode.
+
+```text
+review          Claude Opus 5.5 xhigh  (chair) ──┐
+review-codex    Codex                           ├── one confirmed critique → lead
+review-claude   Claude Opus 5.6 xhigh  (peer)  ──┘
+```
+
+The two Claude sessions have separate identities, drafts and votes. Use the exact window name with `--replace-reviewer` to replace only the missing seat. HCO rechecks that seat's original model and effort before replacement. Keep the normal distinct client names in your team file. HCO creates the second Claude session only during fallback.
 
 ## Inside one round
 

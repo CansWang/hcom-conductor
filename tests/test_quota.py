@@ -7,6 +7,7 @@ from unittest.mock import patch
 import hco_panel as panel
 import test_models
 import test_panel
+import test_replacement
 
 APP = test_panel.APP
 
@@ -56,6 +57,9 @@ class Launch(unittest.TestCase):
     prepare = test_panel.Panel.prepare
     launch = test_panel.Panel.launch
     failure = test_models.Models.failure
+    operator = test_models.Models.operator
+    act = test_panel.Panel.act
+    request = test_replacement.Replacement.request
 
     def setup_panel(self, fraction, levels=("xhigh",)):
         self.prepare()
@@ -66,24 +70,69 @@ class Launch(unittest.TestCase):
     def test_below_cutoff_and_reattach(self):
         self.setup_panel(.19999)
         saved = self.default.read_bytes()
-        calls = self.launch("--no-yolo", count=4)
+        calls = self.launch("--no-yolo", count=5)
         roles = {a[a.index("--tag")+1]: a for a in calls if a}
-        self.assertEqual(set(roles), {"lead", "review", "rcodex"})
-        self.assertEqual(roles["review"][0], "claude")
-        for flag, expected in (("--model", "claude-opus-5-5"), ("--effort", "xhigh")):
-            self.assertEqual(roles["review"][roles["review"].index(flag)+1], expected)
+        self.assertEqual(set(roles), {"lead", "review", "rcodex", "rclaude"})
+        for tag, model in (("review", "claude-opus-5-5"), ("rclaude", "claude-opus-5-6")):
+            self.assertEqual(roles[tag][0], "claude")
+            for flag, expected in (("--model", model), ("--effort", "xhigh")):
+                self.assertEqual(roles[tag][roles[tag].index(flag)+1], expected)
         self.assertIn("claude-opus-5-6", roles["lead"])
         self.assertIn("gpt-6.3-astra", roles["rcodex"])
         self.assertNotIn("--dangerously-skip-permissions", roles["review"])
         (self.base / "quota").unlink()
         self.attach(self.repo)
         status = self.cmd(APP, "demo", "-l")
-        self.assertIn("Reviewers (chair first): claude, codex", status)
+        self.assertIn("Reviewers (chair first): claude, codex, claude", status)
+        self.assertIn("review_chair: opus 5.5 -> claude-opus-5-5 (effort xhigh", status)
+        self.assertIn("review_claude: opus 5.6 -> claude-opus-5-6 (effort xhigh", status)
         self.assertIn("weekly quota was below 20%", status)
         self.assertIn("worker: sonnet latest -> claude-sonnet-5-6", status)
         self.assertNotIn("review_agy", status)
         self.assertEqual((self.base / "agy-calls").read_text().splitlines(), ["--version", "usage"])
         self.assertEqual(saved, self.default.read_bytes())
+        self.cmd(APP, "demo", "--stop")
+        self.assertEqual((self.base / "exits").read_text().splitlines(),
+                         ["rclaude", "rcodex", "review", "lead", "dashboard"])
+
+    def start_fallback(self):
+        self.setup_panel(.1)
+        with patch.object(self, "prepare"):
+            test_replacement.Replacement.start(self)
+
+    def test_independent_votes(self):
+        self.start_fallback()
+        test_replacement.Replacement.propose(self)
+        with panel.inbox.database(self.folder, readonly=True) as db:
+            state = panel.current(db)
+        self.assertEqual(state["seats"], {"review": "claude", "review-codex": "codex",
+                                          "review-claude": "claude"})
+        self.assertEqual(len(set(state["owners"].values())), 4)  # lead plus three reviewers
+        self.assertEqual(panel.verified(state), "APPROVED")
+        del state["confirmations"]["review-claude"]
+        with self.assertRaisesRegex(ValueError, "Incomplete panel"):
+            panel.verified(state)
+        self.act("review", "deliver")
+
+    def replace_seat(self, role, model):
+        self.start_fallback()
+        test_replacement.Replacement.drop(self, role)
+        (self.base / "quota").unlink()
+        if role == "review":
+            test_models.catalogs(self)  # The peer is available but the chair is missing.
+            self.assertIn("claude-opus-5-5 unavailable", self.failure(*self.replace, "--dry-run"))
+            test_models.catalogs(self, opus55=["xhigh"])
+        self.operator(*self.replace)
+        call = self.team_calls(6)[-1]
+        self.assertEqual(call[call.index("--model")+1], model)
+        self.assertEqual(call[call.index("--effort")+1], "xhigh")
+        self.assertEqual(call[call.index("--tag")+1], panel.tag(role))
+
+    def test_replace_chair(self):
+        self.replace_seat("review", "claude-opus-5-5")
+
+    def test_replace_peer(self):
+        self.replace_seat("review-claude", "claude-opus-5-6")
 
     def test_exact_cutoff_keeps_agy(self):
         self.setup_panel(.2)
@@ -103,6 +152,10 @@ class Launch(unittest.TestCase):
         self.assertIn("opus 5.5 unavailable", self.failure("--no-yolo"))
         test_models.catalogs(self, opus55=["high"])
         self.assertIn("does not support effort xhigh", self.failure("--no-yolo"))
+        test_models.catalogs(self, opus55=["xhigh"])
+        tool = self.base / "bin/claude"
+        tool.write_text(tool.read_text().replace("claude-opus-5-6", "claude-opus-5-7"))
+        self.assertIn("review_claude opus 5.6 unavailable", self.failure("--no-yolo"))
         self.assertFalse((self.base / "calls").exists())
 
     def test_invalid_quota_blocks_launch(self):

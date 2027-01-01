@@ -47,12 +47,16 @@ def require(test, message):
         raise ValueError(message)
 
 
-def seats(names):
+def seats(names, *, requested=False):
+    # Only the automatic fallback may share a client between chair and peer.
+    # The roles, HCOM tags and panel votes remain distinct.
     require(
         isinstance(names, list)
         and names
         and all(n in CLIENTS for n in names)
-        and len(set(names)) == len(names),
+        and (len(set(names)) == len(names)
+             or (not requested and names[0] == "claude" and "agy" not in names
+                 and len(set(names[1:])) == len(names) - 1)),
         "Expected distinct reviewers from agy,codex,claude",
     )
     return {"review" if i == 0 else "review-" + name: name for i, name in enumerate(names)}
@@ -62,8 +66,22 @@ def tag(role):
     return role.replace("review-", "r")
 
 
-MODEL_CLIENTS = {"lead": "claude", "worker": "claude", **{"review_" + c: c for c in CLIENTS}}
+MODEL_CLIENTS = {"lead": "claude", "worker": "claude", "review_chair": "claude",
+                 **{"review_" + c: c for c in CLIENTS}}
 MODEL_FIELDS = ("family", "version", "effort")
+
+
+def reviewer_key(role, client, config):
+    if role == "review" and "review_chair" in config.get("models", {}):
+        return "review_chair"
+    return "review_" + client
+
+
+def fallback_models(names):
+    result = {"review_chair": dict(family="opus", version="5.5", effort="xhigh")}
+    if "claude" in names[1:]:
+        result["review_claude"] = dict(family="opus", version="5.6", effort="xhigh")
+    return result
 
 
 def validate_spec(role, spec):
@@ -250,6 +268,7 @@ def settings(path, *, required=False, fingerprints=None):
     if "models" in data:
         require(isinstance(data["models"], dict), f"{path}: expected [models]")
         for role, spec in data["models"].items():
+            require(role != "review_chair", "review_chair is reserved for automatic quota fallback")
             validate_spec(role, spec)
     if "review" in data:
         review = data["review"]
@@ -258,7 +277,7 @@ def settings(path, *, required=False, fingerprints=None):
             f"{path}: invalid [review] settings",
         )
         names = review.get("reviewers")
-        seats(names)
+        seats(names, requested=True)
         chair = review.get("chair", names[0])
         require(chair in names, f"{path}: chair must be a reviewer")
         review["reviewers"] = [chair] + [n for n in names if n != chair]
@@ -327,7 +346,7 @@ def config(folder, args):
         if "agy" not in roster:
             sources.pop("model", None)
     names = review.get("reviewers", ["codex"])
-    seats(names)
+    seats(names, requested=True)
     active = {"lead", "worker", *("review_" + name for name in names)}
     for role in models.keys() - active:
         del models[role]
@@ -495,34 +514,42 @@ def fresh_launch(config, args):
         remaining = weekly_remaining(check[0])
         if remaining < GEMINI_WEEKLY_MIN:
             # Do not mutate the original profile used for the launch-time consistency check.
-            config["names"] = ["claude"] + (["codex"] if "codex" in config["names"] else [])
+            peers = [name for name in config["names"] if name != "agy"]
+            config["names"] = ["claude", *peers]
             config["model"] = None
-            config["models"] = dict(config["models"], review_claude=dict(
-                family="opus", version="5.5", effort="xhigh"))
-            config["models"].pop("review_agy", None)
+            models = config["models"] = dict(config["models"])
+            models.pop("review_agy", None)
             sources = config["sources"] = dict(config["sources"])
             sources.pop("models.review_agy", None)
             sources.pop("model", None)
-            sources["review"] = sources["models.review_claude"] = "weekly quota"
+            sources["review"] = "weekly quota"
+            for role, spec in fallback_models(config["names"]).items():
+                models[role] = spec
+                sources["models." + role] = "weekly quota"
             print("WARNING: Gemini weekly quota below 20%. Skipping agy for this launch. "
-                  "Chair: Claude Opus 5.5 (xhigh).", file=sys.stderr, flush=True)
+                  "Chair: Claude Opus 5.5 (xhigh)."
+                  + (" Independent Claude reviewer: Opus 5.6 (xhigh)." if "claude" in peers else ""),
+                  file=sys.stderr, flush=True)
             check = None
     yolo = permissions(config, args)
     preflight(config, yolo, checked=check)
     return yolo, check
 
 
-def preflight(config, yolo, *, replacement=False, checked=None):
-    if "agy" in config["names"]:
+def preflight(config, yolo, *, replacement=False, checked=None, seat=None):
+    reviewers = seats(config["names"])
+    if seat is not None:
+        reviewers = {seat: reviewers[seat]}
+    if "agy" in reviewers.values():
         identity, installed = checked or current_agy()
         if agy_identity() != identity:
             refuse_agy("Executable changed before model lookup.")
-    for name in config["names"]:
+    for name in set(reviewers.values()):
         require(shutil.which(name), f"Missing reviewer executable: {name}")
-    roles = ["review_" + client for client in config["names"]]
+    roles = [reviewer_key(role, client, config) for role, client in reviewers.items()]
     if not replacement:
         roles.extend(["lead", "worker"])
-    if "agy" not in config["names"]:
+    if "agy" not in reviewers.values():
         pin_models(config, roles)
         return
     help_text = sp.check_output(["agy", "--help"], text=True, stderr=sp.STDOUT, timeout=12)
@@ -569,6 +596,12 @@ def live(session):
     require(isinstance(models, dict) and isinstance(pins, dict) and pins.keys() == models.keys(),
             "Missing or inconsistent live model pins. Inspect team before launch.")
     require(model_lock(data) == lock, "Live model settings changed or missing. Inspect team before launch.")
+    if "review_chair" in models or data["names"].count("claude") == 2:
+        actual = {k: v for k, v in models.items() if k in ("review_chair", "review_claude")}
+        require(data["names"][0] == "claude" and "agy" not in data["names"]
+                and data.get("sources", {}).get("review") == "weekly quota"
+                and actual == fallback_models(data["names"]),
+                "Inconsistent quota fallback seats or models. Inspect team before launch.")
     for role, model in pins.items():
         spec = models[role]
         validate_spec(role, spec)

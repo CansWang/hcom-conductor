@@ -1415,7 +1415,7 @@ def reviewer_window(session, role, root, config, yolo, command, common, agy_chec
         if yolo:
             flags.append("--dangerously-bypass-approvals-and-sandbox")
     option = "--append-system-prompt" if client == "claude" else "--hcom-system-prompt"
-    return new_window(session, role, root, *argv, *panel.model_args(config, "review_" + client),
+    return new_window(session, role, root, *argv, *panel.model_args(config, panel.reviewer_key(role, client, config)),
                       *flags, option, common)
 
 
@@ -1595,7 +1595,7 @@ def replace_reviewer(folder, session, role, dry_run):
     if client == "agy":
         panel.validate_model(config["model"], [client])
     require(shutil.which("hcom"), "Missing HCOM launcher")
-    check = panel.preflight(dict(config, names=[client]), yolo, replacement=True)
+    check = panel.preflight(config, yolo, replacement=True, seat=role)
     print(f"{folder.name}: replace missing {role} ({client}) only. Permissions: {'YOLO' if yolo else 'default'}.")
     if before["request"]:
         print(f"Supersede request #{before['request']['event']}. Preserve evidence and repeat the round from scratch.")
@@ -1604,8 +1604,8 @@ def replace_reviewer(folder, session, role, dry_run):
         return
     require(input("Confirm no unrecorded jobs remain. Enter to replace or type no to cancel: ") == "", "Cancelled")
     require(shutil.which("hcom") and shutil.which(client), "Launch tools changed. Check PATH and retry.")
-    if (check or "review_" + client in config.get("pins", {})) and (
-            panel.preflight(dict(config, names=[client]), yolo, replacement=True) != check):
+    if (check or panel.reviewer_key(role, client, config) in config.get("pins", {})) and (
+            panel.preflight(config, yolo, replacement=True, seat=role) != check):
         panel.refuse_agy("Reviewer executable changed. Retry replacement.")
     root = folder.parent.parent
     with directory_lock(folder):
@@ -2425,6 +2425,10 @@ def main():
                 print("Reviewers (chair first):", ", ".join(config["names"]), config["model"] or "")
                 if config["sources"].get("review") == "weekly quota":
                     print("Chair selected at launch because Gemini weekly quota was below 20%.")
+                    if "review_chair" in config.get("pins", {}):
+                        print("  review (chair):", config["pins"]["review_chair"])
+                        if "review-claude" in roles:
+                            print("  review-claude (independent):", config["pins"]["review_claude"])
                 overrides = [key for key, source in config["sources"].items() if source == "command"]
                 if overrides:
                     print("Launch overrides:", ", ".join(overrides))

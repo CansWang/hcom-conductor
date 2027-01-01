@@ -190,6 +190,7 @@ sys.stdout.write("200")
             'yolo="yes"',
             "oops=1",
             '[review]\nreviewers=["agy","agy"]',
+            '[review]\nreviewers=["claude","claude"]',
             '[review]\nreviewers=["agy"]\nchair="claude"',
         ):
             self.default.write_text("version = 1\n" + text)

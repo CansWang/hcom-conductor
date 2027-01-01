@@ -129,10 +129,12 @@ If the version differs, HCO shows both versions and stops. Run `agy update` if b
 | Gemini weekly quota left | Startup decision |
 | --- | --- |
 | 20% or more | Keep the requested chair, reviewers and model settings. |
-| Less than 20% | Skip Gemini. Use one independent Claude Opus 5.5 chair with `xhigh` effort. Keep Codex if requested. |
+| Less than 20% | Replace Gemini with an Opus 5.5 `xhigh` chair. Keep a requested Claude reviewer in a separate Opus 5.6 `xhigh` session. Keep Codex if requested. |
 | Missing, ambiguous or unreadable | Stop before starting the team. Check `agy usage --json` or select reviewers without Gemini. |
 
-For example, at 19% the usual three-reviewer panel becomes Claude and Codex. Even on a custom roster, the fallback replaces the chair and overrides the Claude reviewer model for that run. HCO stops if the exact Claude model or effort is unavailable. The lead, workers and team file stay unchanged. The permission prompt shows the effective roster. Check it later with `hco demo -l`. Reattaching or replacing a reviewer keeps the saved team selection. HCO does not poll quota during a running review.
+At 19% the usual panel still has three votes. The Opus 5.5 chair (`review`), Codex (`review-codex`) and Opus 5.6 peer (`review-claude`) each confirm the same critique. A smaller panel keeps its original size too. The fallback pins override Claude reviewer preferences for that run, including `latest`. HCO stops if a required version or effort is unavailable. The lead, workers and team file stay unchanged.
+
+Check the active seats and pinned models with `hco demo -l`. Reattaching or replacing a reviewer keeps the original seat settings. HCO checks quota only at fresh startup. A running two-reviewer team from an older release retains its original panel.
 
 > **Disk-write warning.** HCO also enforces a hard minimum of **1.5.31**. Older builds could repeatedly rewrite a growing background task log, causing excessive writes and accelerated solid-state drive (SSD) wear. Save work and restart old clients after updating. This launch check cannot change an already running process or guarantee future releases are free of defects. See [Google's fix information](https://discuss.ai.google.dev/t/bug-severe-ssd-write-amplification-background-task-logs-task-log-truncated-via-o-trunc-and-rewritten-in-full-every-second-agy-1-5-30-language-server-2-40-0/213749) and [the original report](https://github.com/google-antigravity/antigravity-cli/issues/1641).
 
